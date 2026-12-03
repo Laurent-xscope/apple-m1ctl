@@ -151,6 +151,27 @@ Also included:
 
 ---
 
-## Disclaimer
+## Risks & Security Trade-offs
 
-For hardware research, benchmarking, and personal tuning on Apple Silicon machines you own. Locking fixed frequencies and disabling idle power-down increases power draw and heat on fanless systems (like the MacBook Air); hardware PMP thermal trips remain active, but use `m1ctl profile balanced` or `m1ctl profile default` when running on battery.
+Read this before enabling `m1ctl` or modifying `nvram boot-args`:
+
+1. **OS Security Surface (SIP & AMFI Off):**
+   - Disabling SIP (`csrutil disable`), setting **Permissive Security**, and booting with `amfi_get_out_of_my_way=1` weakens macOS code-signing and private-entitlement enforcement system-wide.
+   - Only run this configuration on a personal/research machine you control — **do not** use it on corporate, shared, or high-security endpoints.
+   - If you prefer to keep AMFI enabled, omit `amfi_get_out_of_my_way=1`: `m1ctl` will automatically fall back to `m1ctl-root` (PMGR fixed frequency, PMP DVFS, XNU/IOGPU sysctls, and E-core daemon isolation still work via `sudo`; only entitled CLPC/SMC/PPM selectors are skipped).
+2. **Heat, Throttling & Battery Drain (Fanless M1 Air):**
+   - `profile high` pins `PCPU=3204 MHz`, `ECPU=2064 MHz`, `SOC/DCS=VMAX`, disables timer coalescing, and sets `debug.noidle=1`. This raises chassis temperature and battery draw.
+   - Hardware PMP thermal protections remain enforced in firmware, so you cannot physically burn out the SoC — however, sustained full load on a fanless chassis will still hit hardware thermal limits faster. Use `sudo m1ctl profile balanced`, `low`, or `default` when on battery.
+3. **Bootloop Risk from Experimental `boot-args`:**
+   - Stick to the verified `boot-args` listed above. Setting untested `ApplePMGR` / `SOCTuner` hardware feature flags that do not exist in your board's `IODeviceTree` can cause an immediate early-boot bootloop.
+   - Always keep `-v` in `boot-args` and know the Recovery rollback command (`nvram boot-args="amfi_get_out_of_my_way=1 -v"`).
+4. **Memory Pressure on 8 GB Systems:**
+   - `apfs_obj_cache_size=65536` adds `~128 MiB` wired metadata cache, `serverperfmode=1` increases kernel wired allocations slightly, and `profile high` raises `iogpu.wired_limit_mb` to `6144 MB` (leaving `2 GB` for macOS). If you run heavy RAM + GPU workloads simultaneously on an 8 GB Mac, switch to `balanced` or `default`.
+5. **macOS Version & SoC Compatibility:**
+   - Undocumented IOKit `IOUserClient` selectors, `ApplePMGR` / `ApplePMP` / `AppleCLPC` properties, and `iogpu.*` sysctls are private Apple internals and may change across macOS updates or non-M1 SoCs (`M2`/`M3`/`M4`). Verified on **Apple M1 (`T8103`) / macOS 15.7.4 (`24G517`)**.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE). Provided **AS IS**, without warranty of any kind — you assume all risk when modifying kernel parameters, NVRAM `boot-args`, or hardware power states.
