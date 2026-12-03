@@ -180,6 +180,7 @@ m1ctl isolate status              # Check background daemons pinned to E-cores
 
 ### Fine-Grained Controls (Bounds-Checked & Reversible)
 ```bash
+sudo m1ctl charge <status|bypass|normal>                          # Native AC bypass charging (AppleSMC CHTE / CH0B)
 sudo m1ctl pmgr fixed-freq <SOC|ECPU|DCS|PCPU|ANE|DISP> <mhz|0>   # 0 unlocks dynamic DVFS
 sudo m1ctl clpc policy <game|sustainable|hip|tasking> <get|on|off>
 sudo m1ctl clpc power-target <therm|hip|lpm> <watts|reset>        # Clamped [4.0, 255.0] W

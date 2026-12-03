@@ -689,6 +689,118 @@ static int cmd_smc_read(const char *key4) {
     return 0;
 }
 
+static int smc_read_raw(const char *key4, uint8_t *buf, uint32_t *out_size, uint32_t *out_type) {
+    io_connect_t conn = MACH_PORT_NULL;
+    if (open_uc("AppleSMCKeysEndpoint", 0, &conn) != KERN_SUCCESS) return 1;
+
+    SMCParamStruct in = {0}, out = {0};
+    size_t out_sz = sizeof(out);
+    in.key = pack_4cc(key4);
+    in.data8 = 9; /* kSMCGetKeyInfo */
+    kern_return_t kr = IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &out_sz);
+    if (kr != KERN_SUCCESS || out.result != 0) {
+        IOServiceClose(conn);
+        return 1;
+    }
+    uint32_t dsize = out.keyInfo.dataSize;
+    uint32_t dtype = out.keyInfo.dataType;
+
+    memset(&in, 0, sizeof(in));
+    in.key = pack_4cc(key4);
+    in.keyInfo.dataSize = dsize;
+    in.data8 = 5; /* kSMCReadKeyWithSMC */
+    out_sz = sizeof(out);
+    kr = IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &out_sz);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS || out.result != 0) return 1;
+
+    if (dsize > 32) dsize = 32;
+    memcpy(buf, out.bytes, dsize);
+    if (out_size) *out_size = dsize;
+    if (out_type) *out_type = dtype;
+    return 0;
+}
+
+static int smc_write_raw(const char *key4, const uint8_t *data, uint32_t size) {
+    if (size == 0 || size > 32) return 1;
+    io_connect_t conn = MACH_PORT_NULL;
+    if (open_uc("AppleSMCKeysEndpoint", 0, &conn) != KERN_SUCCESS) return 1;
+
+    SMCParamStruct in = {0}, out = {0};
+    size_t out_sz = sizeof(out);
+    in.key = pack_4cc(key4);
+    in.keyInfo.dataSize = size;
+    in.data8 = 6; /* kSMCWriteKeyWithSMC */
+    memcpy(in.bytes, data, size);
+    kern_return_t kr = IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &out_sz);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS || out.result != 0) {
+        fprintf(stderr, "SMC write '%s' failed: kr=0x%08x res=0x%02x (requires sudo + amfi_get_out_of_my_way=1)\n",
+                key4, kr, out.result);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_charge(const char *mode) {
+    uint8_t buf[32] = {0};
+    uint32_t sz = 0;
+    int use_chte = (smc_read_raw("CHTE", buf, &sz, NULL) == 0 && sz == 4);
+    int use_ch0b = (!use_chte && smc_read_raw("CH0B", buf, &sz, NULL) == 0 && sz == 1);
+
+    if (!use_chte && !use_ch0b) {
+        fprintf(stderr, "error: neither SMC 'CHTE' (macOS 15+) nor 'CH0B' (macOS 13/14) found (requires amfi_get_out_of_my_way=1)\n");
+        return 1;
+    }
+
+    if (strcmp(mode, "status") == 0) {
+        if (use_chte) {
+            uint32_t v = 0; memcpy(&v, buf, 4);
+            printf("AppleSMC Charging Control (CHTE): %s (u32=%u)\n",
+                   v != 0 ? "BYPASS / charging inhibited (running on AC)" : "NORMAL / charging enabled", v);
+        } else {
+            printf("AppleSMC Charging Control (CH0B): %s (u8=0x%02x)\n",
+                   buf[0] != 0 ? "BYPASS / charging inhibited (running on AC)" : "NORMAL / charging enabled", buf[0]);
+        }
+        return 0;
+    }
+
+    if (geteuid() != 0) {
+        fprintf(stderr, "error: 'm1ctl charge %s' requires sudo (run: sudo m1ctl charge %s)\n", mode, mode);
+        return 1;
+    }
+
+    int want_bypass = 0;
+    if (strcmp(mode, "bypass") == 0) {
+        want_bypass = 1;
+    } else if (strcmp(mode, "normal") == 0) {
+        want_bypass = 0;
+    } else {
+        fprintf(stderr, "usage: sudo m1ctl charge <status|bypass|normal>\n");
+        return 1;
+    }
+
+    if (use_chte) {
+        uint32_t val = want_bypass ? 1U : 0U;
+        uint8_t w[4]; memcpy(w, &val, 4);
+        if (smc_write_raw("CHTE", w, 4) != 0) return 1;
+        uint8_t rb[32] = {0}; uint32_t rsz = 0;
+        if (smc_read_raw("CHTE", rb, &rsz, NULL) == 0 && rsz == 4) {
+            uint32_t rv = 0; memcpy(&rv, rb, 4);
+            printf("AppleSMC CHTE set to %u -> %s\n", rv,
+                   rv != 0 ? "BYPASS charging ON (direct AC power)" : "NORMAL charging ON");
+        }
+        return 0;
+    } else {
+        uint8_t v = want_bypass ? 0x02 : 0x00;
+        if (smc_write_raw("CH0B", &v, 1) != 0) return 1;
+        (void)smc_write_raw("CH0C", &v, 1);
+        printf("AppleSMC CH0B/CH0C set to 0x%02x -> %s\n", v,
+               want_bypass ? "BYPASS charging ON (direct AC power)" : "NORMAL charging ON");
+        return 0;
+    }
+}
+
 static int cmd_smc_sensors(void) {
     io_connect_t conn = MACH_PORT_NULL;
     if (open_uc("AppleSMCSensorDispatcher", 0, &conn) != KERN_SUCCESS) return 1;
@@ -1012,6 +1124,7 @@ static void usage(void) {
            "  m1ctl profile                   (list profile details)\n"
            "  m1ctl isolate status            (check background daemons on E-cores)\n"
            "  sudo m1ctl isolate <on|off>     (pin noisy Apple daemons to E-cores)\n"
+           "  sudo m1ctl charge <status|bypass|normal>  (AC bypass charging via AppleSMC CHTE/CH0B)\n"
            "  m1ctl status                    (show live sysctls, CLPC targets, PMP DVFS & temps)\n\n"
            "Read-only telemetry:\n"
            "  m1ctl clpc ver | legend\n"
@@ -1039,6 +1152,8 @@ int main(int argc, char **argv) {
         if (argc < 3 || strcmp(argv[2], "status") == 0) return cmd_isolate(-1);
         if (strcmp(argv[2], "on") == 0) return cmd_isolate(1);
         if (strcmp(argv[2], "off") == 0) return cmd_isolate(0);
+    } else if (strcmp(argv[1], "charge") == 0) {
+        return cmd_charge(argc >= 3 ? argv[2] : "status");
     } else if (strcmp(argv[1], "status") == 0) {
         return cmd_status();
     } else if (strcmp(argv[1], "clpc") == 0 && argc >= 3) {
