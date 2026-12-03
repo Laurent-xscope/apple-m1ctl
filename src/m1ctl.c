@@ -713,10 +713,10 @@ static int sysctl_i32_set(const char *name, int val) {
 
 static int cmd_profile_list(void) {
     printf("Available profiles (run with sudo):\n"
-           "  default  : Apple stock dynamic DVFS (PCPU/ECPU auto, PMP reset, daemons normal, coalesce=1, noidle=0, IOGPU stock)\n"
-           "  low      : Cool & max battery (auto DVFS, CLPC LPM=8W & therm=10W, coalesce=1, lowpri io throttle=1, noidle=0, IOGPU stock)\n"
-           "  balanced : Cool idle + crisp burst (auto DVFS, SOC/DCS=[VNOM..VMAX] persistent, coalesce=0, noidle=0, IOGPU stock)\n"
-           "  high     : Max performance (PCPU=3204MHz, ECPU=2064MHz, GameMode=on, SOC/DCS=VMAX, daemons->E-core, coalesce=0, noidle=1, IOGPU collector=off & VRAM=6144MB)\n");
+           "  default : Apple stock dynamic DVFS (PCPU/ECPU auto, PMP reset, daemons normal, coalesce=1, noidle=0, IOGPU stock)\n"
+           "  battery : Max battery saver (auto DVFS, CLPC sustainable=on + LPM=6W & therm=8W [no turbo], SOC/DCS=[VMIN..VNOM], daemons->E-core, coalesce=1, lowpri io throttle=1, noidle=0, IOGPU stock)\n"
+           "  medium  : Cool idle + snappy burst (auto DVFS, SOC/DCS=[VNOM..VMAX] persistent, daemons->E-core, coalesce=0, noidle=0, IOGPU stock)\n"
+           "  high    : Max performance (PCPU=3204MHz, ECPU=2064MHz, GameMode=on, SOC/DCS=VMAX, daemons->E-core, coalesce=0, noidle=1, IOGPU collector=off & VRAM=6144MB)\n");
     return 0;
 }
 
@@ -732,6 +732,7 @@ static int cmd_profile(const char *name) {
         rc |= cmd_pmgr_fixed_freq("PCPU", 0);
         rc |= cmd_pmgr_fixed_freq("ECPU", 0);
         (void)cmd_clpc_policy("game", "off");
+        (void)cmd_clpc_policy("sustainable", "off");
         rc |= cmd_clpc_power_target("therm", "reset");
         rc |= cmd_clpc_power_target("lpm", "reset");
         rc |= pmp_dvfs_reset_internal(1);
@@ -741,24 +742,32 @@ static int cmd_profile(const char *name) {
         rc |= sysctl_i32_set("debug.noidle", 0);
         rc |= sysctl_i32_set("iogpu.disable_wired_collector", 0);
         rc |= sysctl_i32_set("iogpu.wired_limit_mb", 0);
-    } else if (strcmp(name, "low") == 0) {
-        printf("[profile: low]\n");
+    } else if (strcmp(name, "battery") == 0) {
+        printf("[profile: battery]\n");
         rc |= cmd_pmgr_fixed_freq("PCPU", 0);
         rc |= cmd_pmgr_fixed_freq("ECPU", 0);
         (void)cmd_clpc_policy("game", "off");
-        rc |= cmd_clpc_power_target("lpm", "8.0");
-        rc |= cmd_clpc_power_target("therm", "10.0");
-        rc |= pmp_dvfs_reset_internal(1);
+        (void)cmd_clpc_policy("sustainable", "on");
+        rc |= cmd_clpc_power_target("lpm", "6.0");
+        rc |= cmd_clpc_power_target("therm", "8.0");
+        uint64_t mn[4] = { 0, 0, 0, UINT64_MAX };
+        uint64_t mx[4] = { 1, 1, 2, UINT64_MAX };
+        if (pmp_dvfs_apply_all(mn, mx, 3, PMP_MAX_WATCHDOG_S) == 0)
+            printf("ApplePMP DVFS: SOC=[0..1] DCS=[0..1] DISP=[0..2] (VMAX capped, watchdog=%llus)\n", PMP_MAX_WATCHDOG_S);
+        else
+            rc = 1;
+        rc |= cmd_isolate(1);
         rc |= sysctl_i32_set("kern.timer.coalescing_enabled", 1);
         rc |= sysctl_i32_set("debug.lowpri_throttle_enabled", 1);
         rc |= sysctl_i32_set("debug.noidle", 0);
         rc |= sysctl_i32_set("iogpu.disable_wired_collector", 0);
         rc |= sysctl_i32_set("iogpu.wired_limit_mb", 0);
-    } else if (strcmp(name, "balanced") == 0) {
-        printf("[profile: balanced]\n");
+    } else if (strcmp(name, "medium") == 0) {
+        printf("[profile: medium]\n");
         rc |= cmd_pmgr_fixed_freq("PCPU", 0);
         rc |= cmd_pmgr_fixed_freq("ECPU", 0);
         (void)cmd_clpc_policy("game", "off");
+        (void)cmd_clpc_policy("sustainable", "off");
         rc |= cmd_clpc_power_target("therm", "reset");
         rc |= cmd_clpc_power_target("lpm", "reset");
         uint64_t mn[4] = { 1, 1, 0, UINT64_MAX };
@@ -767,6 +776,7 @@ static int cmd_profile(const char *name) {
             printf("ApplePMP DVFS: SOC=[1..2] DCS=[1..2] DISP=[0..2] (until reset, watchdog=%llus)\n", PMP_MAX_WATCHDOG_S);
         else
             rc = 1;
+        rc |= cmd_isolate(1);
         rc |= sysctl_i32_set("kern.timer.coalescing_enabled", 0);
         rc |= sysctl_i32_set("debug.lowpri_throttle_enabled", 0);
         rc |= sysctl_i32_set("debug.noidle", 0);
@@ -776,6 +786,7 @@ static int cmd_profile(const char *name) {
         printf("[profile: high]\n");
         rc |= cmd_pmgr_fixed_freq("PCPU", 3204);
         rc |= cmd_pmgr_fixed_freq("ECPU", 2064);
+        (void)cmd_clpc_policy("sustainable", "off");
         if (cmd_clpc_policy("game", "on") != 0)
             printf("note: CLPC GameMode skipped (needs reboot with amfi_get_out_of_my_way=1)\n");
         rc |= cmd_clpc_power_target("therm", "reset");
@@ -842,7 +853,7 @@ static int cmd_status(void) {
 static void usage(void) {
     printf("m1ctl — Apple M1 (T8103) Entitled Power & Performance Controller\n\n"
            "Profiles & isolation (requires sudo for changes):\n"
-           "  sudo m1ctl profile <default|low|balanced|high>\n"
+           "  sudo m1ctl profile <default|battery|medium|high>\n"
            "  m1ctl profile                   (list profile details)\n"
            "  m1ctl isolate status            (check background daemons on E-cores)\n"
            "  sudo m1ctl isolate <on|off>     (pin noisy Apple daemons to E-cores)\n"

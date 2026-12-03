@@ -149,17 +149,17 @@ Switch profiles anytime — **live, no reboot required**:
 
 ```bash
 sudo m1ctl profile high      # Max performance & lowest latency
-sudo m1ctl profile balanced  # Cool idle + snappy burst
-sudo m1ctl profile low       # Cool & max battery life
+sudo m1ctl profile medium    # Cool idle + snappy burst
+sudo m1ctl profile battery   # Max battery saver (no turbo, E-core isolation)
 sudo m1ctl profile default   # Restore Apple stock behavior
 ```
 
 | Profile | CPU (`PCPU` / `ECPU`) | `ApplePMP` (`SOC` / `DCS`) | `CLPC` | `XNU` / `IOGPU` | Background Daemons |
 |---|---|---|---|---|---|
-| **`high`** | Fixed `3204` / `2064 MHz` | `VMAX` (`[2..2]`) | `GameMode=on`, targets `255 W` | `coalesce=0`, `noidle=1`, `disable_wired_collector=1`, `wired_limit_mb=6144` | Pinned to E-cores (`PRIO_DARWIN_BG`) |
-| **`balanced`** | Dynamic DVFS | `[VNOM..VMAX]` (`[1..2]`) | `GameMode=off`, targets `255 W` | `coalesce=0`, `noidle=0`, IOGPU stock | Normal |
-| **`low`** | Dynamic DVFS | Reset (`[0..2]`) | `LPM=8 W`, `Therm=10 W` | `coalesce=1`, `lowpri_throttle=1`, `noidle=0`, IOGPU stock | Normal |
-| **`default`** | Dynamic DVFS | Reset (`[0..2]`) | `GameMode=off`, targets `255 W` | `coalesce=1`, `lowpri_throttle=0`, `noidle=0`, IOGPU stock | Normal |
+| **`high`** | Fixed `3204` / `2064 MHz` | `VMAX` (`[2..2]`) | `GameMode=on`, `sustainable=off`, targets `255 W` | `coalesce=0`, `noidle=1`, `disable_wired_collector=1`, `wired_limit_mb=6144` | Pinned to E-cores (`PRIO_DARWIN_BG`) |
+| **`medium`** | Dynamic DVFS | `[VNOM..VMAX]` (`[1..2]`) | `GameMode=off`, `sustainable=off`, targets `255 W` | `coalesce=0`, `noidle=0`, IOGPU stock | Pinned to E-cores (`PRIO_DARWIN_BG`) |
+| **`battery`** | Dynamic DVFS (no turbo spikes) | `[VMIN..VNOM]` (`[0..1]`, `VMAX` capped) | `GameMode=off`, `sustainable=on`, `LPM=6 W`, `Therm=8 W` | `coalesce=1`, `lowpri_throttle=1`, `noidle=0`, IOGPU stock | Pinned to E-cores (`PRIO_DARWIN_BG`) |
+| **`default`** | Dynamic DVFS | Reset (`[0..2]`) | `GameMode=off`, `sustainable=off`, targets `255 W` | `coalesce=1`, `lowpri_throttle=0`, `noidle=0`, IOGPU stock | Normal |
 
 ---
 
@@ -270,12 +270,12 @@ Read this before enabling `m1ctl` or modifying `nvram boot-args`:
    - If you prefer to keep AMFI enabled, omit `amfi_get_out_of_my_way=1`: `m1ctl` will automatically fall back to `m1ctl-root` (PMGR fixed frequency, PMP DVFS, XNU/IOGPU sysctls, and E-core daemon isolation still work via `sudo`; only entitled CLPC/SMC/PPM selectors are skipped).
 2. **Heat, Throttling & Battery Drain (Fanless M1 Air):**
    - `profile high` pins `PCPU=3204 MHz`, `ECPU=2064 MHz`, `SOC/DCS=VMAX`, disables timer coalescing, and sets `debug.noidle=1`. This raises chassis temperature and battery draw.
-   - Hardware PMP thermal protections remain enforced in firmware, so you cannot physically burn out the SoC — however, sustained full load on a fanless chassis will still hit hardware thermal limits faster. Use `sudo m1ctl profile balanced`, `low`, or `default` when on battery.
+   - Hardware PMP thermal protections remain enforced in firmware, so you cannot physically burn out the SoC — however, sustained full load on a fanless chassis will still hit hardware thermal limits faster. Use `sudo m1ctl profile medium`, `battery`, or `default` when on battery.
 3. **Bootloop Risk from Experimental `boot-args`:**
    - Stick to the verified `boot-args` listed above. Setting untested `ApplePMGR` / `SOCTuner` hardware feature flags that do not exist in your board's `IODeviceTree` can cause an immediate early-boot bootloop.
    - Always keep `-v` in `boot-args` and know the Recovery rollback command (`nvram boot-args="amfi_get_out_of_my_way=1 -v"`).
 4. **Memory Pressure on 8 GB Systems:**
-   - `apfs_obj_cache_size=65536` adds `~128 MiB` wired metadata cache, `serverperfmode=1` increases kernel wired allocations slightly, and `profile high` raises `iogpu.wired_limit_mb` to `6144 MB` (leaving `2 GB` for macOS). If you run heavy RAM + GPU workloads simultaneously on an 8 GB Mac, switch to `balanced` or `default`.
+   - `apfs_obj_cache_size=65536` adds `~128 MiB` wired metadata cache, `serverperfmode=1` increases kernel wired allocations slightly, and `profile high` raises `iogpu.wired_limit_mb` to `6144 MB` (leaving `2 GB` for macOS). If you run heavy RAM + GPU workloads simultaneously on an 8 GB Mac, switch to `medium` or `default`.
 5. **macOS Version & SoC Compatibility:**
    - Undocumented IOKit `IOUserClient` selectors, `ApplePMGR` / `ApplePMP` / `AppleCLPC` properties, and `iogpu.*` sysctls are private Apple internals and may change across macOS updates or non-M1 SoCs (`M2`/`M3`/`M4`). Verified on **Apple M1 (`T8103`) / macOS 15.7.4 (`24G517`)**.
 
