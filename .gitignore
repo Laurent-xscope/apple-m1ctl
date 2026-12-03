@@ -1,0 +1,6 @@
+bin/
+_tmp/
+*.i64
+*.idb
+*.o
+.DS_Store

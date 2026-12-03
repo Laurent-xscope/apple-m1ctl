@@ -1,0 +1,156 @@
+# `apple-m1ctl`
+
+**Low-level CPU frequency, fabric DVFS, GPU memory, and performance controller for Apple Silicon M1 (`T8103`) on macOS — backed by full IDA Pro reverse engineering of Apple's power, storage, and GPU kernel extensions.**
+
+`m1ctl` gives you direct, bounds-checked control over Apple's undocumented `ApplePMGR`, `ApplePMP`, `AppleCLPC`, `ApplePPM`, `AppleSMC`, `XNU`, and `IOGPUFamily` interfaces to lock CPU frequencies (`PCPU` / `ECPU`), pin SoC & DRAM fabric DVFS (`SOC` / `DCS`), eliminate timer & GPU GART stutter, raise Metal VRAM limits, and isolate noisy background daemons to E-cores — all reversible in one command.
+
+---
+
+## Verified Benchmark Gains (Apple M1 `MacBookAir10,1`, 8 GB, macOS 15.7.4)
+
+| Workload / Metric | Stock (`default`) | `m1ctl profile high` + Safe `boot-args` | Gain |
+|---|---:|---:|---|
+| **Burst CPU / ramp-up latency** | `6.695 ms` | `3.442 ms` | **`+94.5%`** (~1.95× faster) |
+| **Timer wakeup jitter (12 ms sleep)** | `+2.95 ms` overshoot | `+0.014 ms` overshoot | **`-99.5%` jitter** |
+| **Memory / Fabric bandwidth (`memcpy` 64 MB)** | `16.09 GB/s` | `25.28 GB/s` | **`+57.1%`** (0 latency regression) |
+| **Cold APFS Sequential Read (512 MB)** | `~2.00 GB/s` | `2.45 GB/s` | **`+22.5%`** |
+| **Sequential Write (`F_NOCACHE`, 512 MB)** | `1.77 GB/s` | `2.09 GB/s` | **`+18.1%`** |
+| **GPU 1 GB Metal Streaming GART Reclaim Spike** | `+1.18 ms` spike | `+0.05 ms` spike | **`-96%` GART stall** |
+| **GPU Metal VRAM (`recommendedMaxWorkingSetSize`)** | `5461 MB` | `6144 MB` | **`+683 MB` (`+12.5%`)** |
+
+> **Honest Hardware Note:** Peak sustained clocks (`3204 MHz` P-core, `2064 MHz` E-core, `1278 MHz` GPU) and 7-core vs 8-core GPU masks are hardware-fused in silicon / signed PMP firmware and cannot be overclocked from macOS. `m1ctl` eliminates DVFS ramp-up lag, fabric downclocking, timer coalescing jitter, background daemon contention, and GART reclaim stalls.
+
+---
+
+## Prerequisites & System Requirements
+
+Tested on **Apple M1 (`T8103` / `MacBookAir10,1` / `J313AP`)** running **macOS 15.7.4 (`24G517`, `RELEASE_ARM64_T8103`)**. Requires Xcode Command Line Tools (`clang`, `codesign`, `make`).
+
+### 1. Required (macOS Recovery)
+Boot into **macOS Recovery** (hold Power button on startup) → **Utilities → Terminal**:
+1. **Disable SIP:**
+   ```bash
+   csrutil disable
+   ```
+2. **Set Startup Security to Permissive Security** (via *Startup Security Utility* in Recovery) so custom `boot-args` are allowed.
+
+### 2. AMFI Disabled — Recommended for Full Entitlements
+Private Apple `IOUserClient` selectors (`CLPC GameMode`, `clpc legend`, `clpc call`, `smc read/sensors`, `ppm status`) require ad-hoc signed private entitlements (`src/entitlements.plist`), which AMFI kills (`SIGKILL`) unless disabled via `boot-args`:
+
+```bash
+sudo nvram boot-args="amfi_get_out_of_my_way=1 -v"
+```
+Then **reboot**.
+
+> **Smart AMFI Fallback:** `bin/m1ctl` is a lightweight dispatcher (`src/m1ctl_dispatch.c`) that inspects `kern.bootargs` at runtime:
+> - **AMFI OFF (`amfi_get_out_of_my_way=1`):** runs `bin/m1ctl-ent` (full private entitlements + CLPC/SMC/PPM).
+> - **AMFI ON:** automatically falls back to unentitled `bin/m1ctl-root` — **no `zsh: killed`**, and CPU fixed frequency (`ApplePMGR`), `ApplePMP` DVFS, `XNU`/`IOGPU` sysctls, and `isolate` still work via `sudo`!
+
+### 3. Optional Verified Safe `boot-args` (Storage + Kernel Boost)
+Tested stable on `RELEASE_ARM64_T8103` (adds APFS speculative read threads, 256 MiB APFS metadata cache, and XNU server limits):
+
+```bash
+sudo nvram boot-args="amfi_get_out_of_my_way=1 -v apfs_specread_threads=8 apfs_obj_cache_size=65536 serverperfmode=1"
+```
+
+> **Warning:** Do **NOT** blindly stack undocumented `ApplePMGR` / `SOCTuner` hardware feature flags (such as `cpu-fast-pll-relock=1`, `fb-caching=1`, or `wake-perf-boost=1`) unless verified present in your machine's `IODeviceTree` — unsupported PMGR flags can cause an early-boot bootloop.
+>
+> **Recovery Rollback:** If any `boot-arg` prevents booting, enter **macOS Recovery → Terminal** and run:
+> ```bash
+> nvram boot-args="amfi_get_out_of_my_way=1 -v"
+> ```
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/Laurent-xscope/apple-m1ctl.git
+cd apple-m1ctl
+make install
+```
+
+This builds `bin/m1ctl`, `bin/m1ctl-ent`, and `bin/m1ctl-root` (`-arch arm64 -O2 -Wall -Wextra -Werror`), ad-hoc signs them, and symlinks `m1ctl` into `/opt/homebrew/bin` (or `/usr/local/bin`).
+
+---
+
+## Built-in Profiles
+
+Switch profiles anytime (live, no reboot required):
+
+```bash
+sudo m1ctl profile high      # Max performance & lowest latency
+sudo m1ctl profile balanced  # Cool idle + snappy burst
+sudo m1ctl profile low       # Cool & max battery life
+sudo m1ctl profile default   # Restore Apple stock behavior
+```
+
+| Profile | CPU (`PCPU` / `ECPU`) | `ApplePMP` (`SOC` / `DCS`) | `CLPC` | `XNU` / `IOGPU` | Background Daemons |
+|---|---|---|---|---|---|
+| **`high`** | Fixed `3204` / `2064 MHz` | `VMAX` (`[2..2]`) | `GameMode=on`, targets `255 W` | `coalesce=0`, `noidle=1`, `disable_wired_collector=1`, `wired_limit_mb=6144` | Pinned to E-cores (`PRIO_DARWIN_BG`) |
+| **`balanced`** | Dynamic DVFS | `[VNOM..VMAX]` (`[1..2]`) | `GameMode=off`, targets `255 W` | `coalesce=0`, `noidle=0`, IOGPU stock | Normal |
+| **`low`** | Dynamic DVFS | Reset (`[0..2]`) | `LPM=8 W`, `Therm=10 W` | `coalesce=1`, `lowpri_throttle=1`, `noidle=0`, IOGPU stock | Normal |
+| **`default`** | Dynamic DVFS | Reset (`[0..2]`) | `GameMode=off`, targets `255 W` | `coalesce=1`, `lowpri_throttle=0`, `noidle=0`, IOGPU stock | Normal |
+
+---
+
+## CLI Command Reference
+
+### Telemetry & Inspection
+```bash
+m1ctl status                      # Live sysctls, CLPC targets, PMP DVFS states & SMC temps
+m1ctl power [ms]                  # Live libIOReport Energy Model wattage per core/cluster
+m1ctl pmp dvfs                    # Hardware ApplePMP DVFS domains (SOC, DCS, DISP)
+m1ctl ppm status                  # ApplePassthroughPPM CPMS & Battery Pmax snapshots
+m1ctl smc sensors                 # Live AppleSMCSensorDispatcher die/chassis temperatures
+m1ctl smc read <4CC>              # Raw 80-byte AppleSMCClient key read
+m1ctl clpc ver | legend           # AppleCLPCUserClient API version & IOReportLegend
+sudo m1ctl clpc call <method>     # CLPC XML RPC (getVersionInfo|getStatus|getTopology|getDVFMTable|getPerfDomainInfo|listThreadGroups)
+m1ctl isolate status              # Check background daemons pinned to E-cores
+```
+
+### Fine-Grained Controls (Bounds-Checked & Reversible)
+```bash
+sudo m1ctl pmgr fixed-freq <SOC|ECPU|DCS|PCPU|ANE|DISP> <mhz|0>   # 0 unlocks dynamic DVFS
+sudo m1ctl clpc policy <game|sustainable|hip|tasking> <get|on|off>
+sudo m1ctl clpc power-target <therm|hip|lpm> <watts|reset>        # Clamped [4.0, 255.0] W
+m1ctl pmp dvfs-set <domain> <min_state> <max_state> [timeout_s]   # Atomic multi-domain pack
+m1ctl pmp dvfs-reset
+m1ctl pmp temp-target <celsius>                                   # Clamped [60.0, 105.0] C
+sudo m1ctl isolate <on|off>                                       # Pin/unpin noisy Apple daemons to E-cores
+```
+
+---
+
+## Reverse Engineering Research (`findings/`)
+
+All controls in `m1ctl` are derived from direct static/dynamic reverse engineering of macOS `15.7.4` (`24G517`) ARM64e kernelcache KEXTs and userspace daemons using headless IDA Pro 9.5 + Hex-Rays:
+
+| Report | Target Binaries / Subsystems |
+|---|---|
+| [01-clpc-soctuner.md](findings/01-clpc-soctuner.md) | `AppleT8103CLPCv3`, `AppleT8020SOCTuner`, `ApplePassthroughPPM` |
+| [02-pmgr-pmp-smc.md](findings/02-pmgr-pmp-smc.md) | `AppleT8103PMGR`, `ApplePMGR`, `ApplePMP`, `AppleSMC` |
+| [03-powerd-thermal.md](findings/03-powerd-thermal.md) | `powerd.arm64e` & `thermalmonitord.arm64e` (High Power Mode, `LifetimeServo`, SMC `'mTPL'`/`'zETM'`) |
+| [04-xnu-kernel-knobs.md](findings/04-xnu-kernel-knobs.md) | XNU `sysctl` inventory & live `ioreg`/`pmset` verification |
+| [05a-clpc-abi.md](findings/05a-clpc-abi.md) | `AppleCLPCUserClient` ABI (`Sel 0/1/4/5`, XML RPC, SystemPolicy, Q8.24 targets) |
+| [05b-pmp-abi.md](findings/05b-pmp-abi.md) | `ApplePMPUserClient` ABI (`_ping`, FastDie/LifetimeServo, DVFS domains & `_setDVFSStates`) |
+| [05c-pmgr-abi.md](findings/05c-pmgr-abi.md) | `ApplePMGR::setProperties` (`ApplePMGR%sFixedFreq`, `DVD*` params, safety/asserts) |
+| [05d-ppm-abi.md](findings/05d-ppm-abi.md) | `ApplePPMUserClient` (`Sel 20/28/29/30/34/35/39` & CPMS `setPropertiesGated`) |
+| [05e-smc-ioreport-abi.md](findings/05e-smc-ioreport-abi.md) | AMFI entitlement canary, `libIOReport.tbd` API, `AppleSMCClient` & `AppleSMCSensorDispatcherUserClient` |
+| [06a-nvme-ans3.md](findings/06a-nvme-ans3.md) | `IONVMeFamily` (`AppleANS3NVMeController` / `IONVMeController` boot-args, `debug.NVMe`, firmware walls) |
+| [06b-iostorage.md](findings/06b-iostorage.md) | `IOStorageFamily` (`IOBlockStorageDriver`, `WriteCacheState`, priority/throttling) |
+| [06c-apfs-vfs.md](findings/06c-apfs-vfs.md) | `apfs.kext` (26 `RELEASE` boot-args, 28 `vfs.generic.apfs.*` sysctls incl. 7 hidden `MASKED`) |
+| [07a-agx-g13g.md](findings/07a-agx-g13g.md) | `com.apple.AGXG13G` (`AGXAccelerator::setProperties`, `AGXDeviceUserClient` `Sel 264/265/269`, 7-of-8 core fuse) |
+| [07b-iogpu-family.md](findings/07b-iogpu-family.md) | `com.apple.iokit.IOGPUFamily` (8 writable `iogpu.*` sysctls, `iogpu_debug` bitmask, GART wired collector) |
+
+Also included:
+- [src/m1ctl.c](src/m1ctl.c) — Core C11 controller
+- [src/m1ctl_dispatch.c](src/m1ctl_dispatch.c) — AMFI-aware launcher (`m1ctl-ent` vs `m1ctl-root`)
+- [src/entitlements.plist](src/entitlements.plist) — Private Apple IOKit/CLPC/SMC/PMP/PPM entitlements
+- [scripts/audit_power_knobs.sh](scripts/audit_power_knobs.sh) — Read-only live system audit script
+
+---
+
+## Disclaimer
+
+For hardware research, benchmarking, and personal tuning on Apple Silicon machines you own. Locking fixed frequencies and disabling idle power-down increases power draw and heat on fanless systems (like the MacBook Air); hardware PMP thermal trips remain active, but use `m1ctl profile balanced` or `m1ctl profile default` when running on battery.
