@@ -1,14 +1,53 @@
-# `apple-m1ctl`
+<div align="center">
 
-**Low-level CPU frequency, fabric DVFS, GPU memory, and performance controller for Apple Silicon M1 (`T8103`) on macOS — backed by full IDA Pro reverse engineering of Apple's power, storage, and GPU kernel extensions.**
+<img src="assets/social-preview.png" alt="apple-m1ctl — Apple Silicon M1 (T8103) CPU, Fabric DVFS, Metal VRAM & Kernel Controller" width="100%" />
 
-`m1ctl` gives you direct, bounds-checked control over Apple's undocumented `ApplePMGR`, `ApplePMP`, `AppleCLPC`, `ApplePPM`, `AppleSMC`, `XNU`, and `IOGPUFamily` interfaces to lock CPU frequencies (`PCPU` / `ECPU`), pin SoC & DRAM fabric DVFS (`SOC` / `DCS`), eliminate timer & GPU GART stutter, raise Metal VRAM limits, and isolate noisy background daemons to E-cores — all reversible in one command.
+<br/>
+
+[![Release](https://img.shields.io/github/v/release/Laurent-xscope/apple-m1ctl?style=flat-square&color=38bdf8)](https://github.com/Laurent-xscope/apple-m1ctl/releases)
+[![Stars](https://img.shields.io/github/stars/Laurent-xscope/apple-m1ctl?style=flat-square&color=facc15)](https://github.com/Laurent-xscope/apple-m1ctl/stargazers)
+[![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/macOS-arm64%20(15.x)-0f172a?style=flat-square&logo=apple&logoColor=white)](#prerequisites--system-requirements)
+[![SoC](https://img.shields.io/badge/Apple%20Silicon-M1%20(T8103)-818cf8?style=flat-square)](#soc--macos-compatibility)
+[![RE Reports](https://img.shields.io/badge/IDA%20Pro%20RE-14%20KEXT%20Reports-c084fc?style=flat-square)](#reverse-engineering-research-findings)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-34d399?style=flat-square)](CONTRIBUTING.md)
+
+<p>
+  <strong>Low-level CPU frequency, fabric DVFS, Metal GPU VRAM, and XNU performance controller for Apple Silicon M1 (<code>T8103</code>) on macOS</strong><br/>
+  <em>Backed by 14 full IDA Pro 9.5 + Hex-Rays kernelcache reverse-engineering reports.</em>
+</p>
+
+<p>
+  <a href="#verified-benchmark-gains">Benchmarks</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#built-in-profiles">Profiles</a> ·
+  <a href="#cli-command-reference">CLI Reference</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#reverse-engineering-research-findings">RE Findings</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="#risks--security-trade-offs">Risks</a>
+</p>
+
+</div>
 
 ---
 
-## Verified Benchmark Gains (Apple M1 `MacBookAir10,1`, 8 GB, macOS 15.7.4)
+## Why `apple-m1ctl`?
 
-| Workload / Metric | Stock (`default`) | `m1ctl profile high` + Safe `boot-args` | Gain |
+`m1ctl` gives power users, systems engineers, Metal/Local-LLM developers, and macOS security researchers direct, bounds-checked control over Apple's undocumented `ApplePMGR`, `ApplePMP`, `AppleCLPC`, `ApplePPM`, `AppleSMC`, `XNU`, and `IOGPUFamily` interfaces:
+
+- **Eliminate DVFS & Fabric Lag:** Lock `PCPU` / `ECPU` frequencies and pin `SOC` / `DCS` fabric DVFS states to remove burst ramp-up latency (`+94.5%` faster burst, `+57.1%` fabric `memcpy` bandwidth).
+- **Kill Jitter & GPU Stutter:** Disable XNU timer coalescing (`-99.5%` wakeup jitter), stop GPU GART wired reclaim stalls (`-96%` spike), and raise Metal `recommendedMaxWorkingSetSize` (`+683 MB` on 8 GB M1 Macs — ideal for Metal, MLX, and `llama.cpp`).
+- **Smart AMFI-Aware Fallback:** Ships with an automatic dispatcher (`m1ctl-ent` vs `m1ctl-root`). Works with AMFI disabled for full private entitlements, or falls back cleanly with AMFI enabled — no `SIGKILL` crashes.
+- **100% Reversible & Open Research:** One command (`sudo m1ctl profile default`) restores stock Apple behavior, and every single selector, struct, and sysctl is documented across **14 IDA Pro RE reports** in [`findings/`](findings/).
+
+---
+
+## Verified Benchmark Gains
+
+Measured on **Apple M1 (`MacBookAir10,1` / `T8103`, 8 GB unified memory, macOS 15.7.4 `24G517`)**:
+
+| Workload / Metric | Stock (`default`) | `m1ctl profile high` + Safe `boot-args` | Verified Gain |
 |---|---:|---:|---|
 | **Burst CPU / ramp-up latency** | `6.695 ms` | `3.442 ms` | **`+94.5%`** (~1.95× faster) |
 | **Timer wakeup jitter (12 ms sleep)** | `+2.95 ms` overshoot | `+0.014 ms` overshoot | **`-99.5%` jitter** |
@@ -19,6 +58,29 @@
 | **GPU Metal VRAM (`recommendedMaxWorkingSetSize`)** | `5461 MB` | `6144 MB` | **`+683 MB` (`+12.5%`)** |
 
 > **Honest Hardware Note:** Peak sustained clocks (`3204 MHz` P-core, `2064 MHz` E-core, `1278 MHz` GPU) and 7-core vs 8-core GPU masks are hardware-fused in silicon / signed PMP firmware and cannot be overclocked from macOS. `m1ctl` eliminates DVFS ramp-up lag, fabric downclocking, timer coalescing jitter, background daemon contention, and GART reclaim stalls.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["m1ctl (dispatcher)<br/>inspects kern.bootargs"] -->|AMFI OFF| ENT["m1ctl-ent<br/>private entitlements"]
+    CLI -->|AMFI ON| ROOT["m1ctl-root<br/>sudo fallback"]
+
+    ENT --> CLPC["AppleCLPCUserClient<br/>GameMode · Power Targets · XML RPC"]
+    ENT --> SMC["AppleSMC / Sensors<br/>Die Temps · Raw 4CC Keys"]
+    ENT --> PPM["ApplePPMUserClient<br/>CPMS · Battery Pmax"]
+
+    ENT --> PMGR["ApplePMGR<br/>Fixed Freq PCPU/ECPU/SOC/DCS"]
+    ROOT --> PMGR
+    ENT --> PMP["ApplePMPUserClient<br/>Fabric DVFS · Temp Target"]
+    ROOT --> PMP
+    ENT --> XNU["XNU / IOGPUFamily<br/>Timer Coalesce · GART · VRAM"]
+    ROOT --> XNU
+    ENT --> ISO["PRIO_DARWIN_BG<br/>Pin Noisy Daemons to E-Cores"]
+    ROOT --> ISO
+```
 
 ---
 
@@ -53,7 +115,8 @@ Tested stable on `RELEASE_ARM64_T8103` (adds APFS speculative read threads, 256 
 sudo nvram boot-args="amfi_get_out_of_my_way=1 -v apfs_specread_threads=8 apfs_obj_cache_size=65536 serverperfmode=1"
 ```
 
-> **Warning:** Do **NOT** blindly stack undocumented `ApplePMGR` / `SOCTuner` hardware feature flags (such as `cpu-fast-pll-relock=1`, `fb-caching=1`, or `wake-perf-boost=1`) unless verified present in your machine's `IODeviceTree` — unsupported PMGR flags can cause an early-boot bootloop.
+> [!WARNING]
+> Do **NOT** blindly stack undocumented `ApplePMGR` / `SOCTuner` hardware feature flags (such as `cpu-fast-pll-relock=1`, `fb-caching=1`, or `wake-perf-boost=1`) unless verified present in your machine's `IODeviceTree` — unsupported PMGR flags can cause an early-boot bootloop.
 >
 > **Recovery Rollback:** If any `boot-arg` prevents booting, enter **macOS Recovery → Terminal** and run:
 > ```bash
@@ -70,13 +133,19 @@ cd apple-m1ctl
 make install
 ```
 
-This builds `bin/m1ctl`, `bin/m1ctl-ent`, and `bin/m1ctl-root` (`-arch arm64 -O2 -Wall -Wextra -Werror`), ad-hoc signs them, and symlinks `m1ctl` into `/opt/homebrew/bin` (or `/usr/local/bin`).
+This compiles `bin/m1ctl`, `bin/m1ctl-ent`, and `bin/m1ctl-root` (`-arch arm64 -O2 -Wall -Wextra -Werror`), ad-hoc signs them, and symlinks `m1ctl` into `/opt/homebrew/bin` (or `/usr/local/bin`).
+
+Verify everything with a read-only check:
+```bash
+m1ctl status
+./scripts/audit_power_knobs.sh
+```
 
 ---
 
 ## Built-in Profiles
 
-Switch profiles anytime (live, no reboot required):
+Switch profiles anytime — **live, no reboot required**:
 
 ```bash
 sudo m1ctl profile high      # Max performance & lowest latency
@@ -122,9 +191,21 @@ sudo m1ctl isolate <on|off>                                       # Pin/unpin no
 
 ---
 
+## SoC & macOS Compatibility
+
+| SoC | Codename | Status | Notes |
+|---|---|---|---|
+| **Apple M1** | `T8103` | Verified | Tested on `MacBookAir10,1` / macOS `15.7.4` (`24G517`) |
+| **Apple M1 Pro / Max / Ultra** | `T6000` / `T6001` / `T6002` | Untested | Same generation PMGR/CLPC/IOGPU architecture — [report your test!](https://github.com/Laurent-xscope/apple-m1ctl/issues/new?template=soc_compatibility.md) |
+| **Apple M2 / M3 / M4** | `T8112` / `T8122` / `T8132` | Untested | XNU/IOGPU sysctls likely work; PMGR/CLPC selectors may differ — [submit findings!](https://github.com/Laurent-xscope/apple-m1ctl/issues/new?template=soc_compatibility.md) |
+
+> Tested `m1ctl` on another Apple Silicon Mac or macOS version? **[Open a Compatibility Report](https://github.com/Laurent-xscope/apple-m1ctl/issues/new?template=soc_compatibility.md)** to help expand support!
+
+---
+
 ## Reverse Engineering Research (`findings/`)
 
-All controls in `m1ctl` are derived from direct static/dynamic reverse engineering of macOS `15.7.4` (`24G517`) ARM64e kernelcache KEXTs and userspace daemons using headless IDA Pro 9.5 + Hex-Rays:
+All controls in `m1ctl` are derived from direct static/dynamic reverse engineering of macOS `15.7.4` (`24G517`) ARM64e kernelcache KEXTs and userspace daemons using headless **IDA Pro 9.5 + Hex-Rays**:
 
 | Report | Target Binaries / Subsystems |
 |---|---|
@@ -143,11 +224,39 @@ All controls in `m1ctl` are derived from direct static/dynamic reverse engineeri
 | [07a-agx-g13g.md](findings/07a-agx-g13g.md) | `com.apple.AGXG13G` (`AGXAccelerator::setProperties`, `AGXDeviceUserClient` `Sel 264/265/269`, 7-of-8 core fuse) |
 | [07b-iogpu-family.md](findings/07b-iogpu-family.md) | `com.apple.iokit.IOGPUFamily` (8 writable `iogpu.*` sysctls, `iogpu_debug` bitmask, GART wired collector) |
 
-Also included:
-- [src/m1ctl.c](src/m1ctl.c) — Core C11 controller
-- [src/m1ctl_dispatch.c](src/m1ctl_dispatch.c) — AMFI-aware launcher (`m1ctl-ent` vs `m1ctl-root`)
-- [src/entitlements.plist](src/entitlements.plist) — Private Apple IOKit/CLPC/SMC/PMP/PPM entitlements
-- [scripts/audit_power_knobs.sh](scripts/audit_power_knobs.sh) — Read-only live system audit script
+### Repository Layout
+- [`src/m1ctl.c`](src/m1ctl.c) — Core C11 controller (zero external dependencies beyond Apple SDK frameworks)
+- [`src/m1ctl_dispatch.c`](src/m1ctl_dispatch.c) — AMFI-aware launcher (`m1ctl-ent` vs `m1ctl-root`)
+- [`src/entitlements.plist`](src/entitlements.plist) — Private Apple IOKit/CLPC/SMC/PMP/PPM entitlements
+- [`scripts/audit_power_knobs.sh`](scripts/audit_power_knobs.sh) — Read-only live system audit script
+
+---
+
+## FAQ
+
+<details>
+<summary><strong>Can <code>apple-m1ctl</code> overclock my M1 CPU or GPU beyond stock clocks?</strong></summary>
+
+No. Maximum voltage/frequency operating points (`3204 MHz` P-core, `2064 MHz` E-core, `1278 MHz` GPU) and disabled GPU cores are fused in silicon and enforced by signed Apple PMP firmware. What `m1ctl` *does* unlock is eliminating DVFS ramp-up lag, fabric downclocking, timer coalescing overshoot, GART reclaim stalls, and Metal VRAM caps.
+</details>
+
+<details>
+<summary><strong>Does this help Local LLMs (<code>llama.cpp</code>, MLX, Ollama) or macOS gaming on 8 GB M1 Macs?</strong></summary>
+
+Yes. `profile high` raises `iogpu.wired_limit_mb` from `5461 MB` to `6144 MB` (`+683 MB` Metal VRAM), disables the GART wired collector (`-96%` 1 GB streaming stall), and pins `SOC`/`DCS` fabric DVFS to `VMAX` (`+57.1%` 64 MB `memcpy` bandwidth). Just monitor memory pressure if running heavy desktop apps alongside large models on 8 GB RAM.
+</details>
+
+<details>
+<summary><strong>Can I use <code>m1ctl</code> without disabling AMFI?</strong></summary>
+
+Yes. If you disable SIP (`csrutil disable`) but keep AMFI enabled, `m1ctl` automatically detects that `amfi_get_out_of_my_way=1` is absent and runs `m1ctl-root`. You still get `ApplePMGR` fixed frequencies, `ApplePMP` fabric DVFS, `XNU` / `IOGPU` sysctls, and E-core daemon isolation via `sudo`. Only entitled `CLPC`, `SMC`, and `PPM` selectors require AMFI off.
+</details>
+
+<details>
+<summary><strong>How do I completely revert everything back to stock Apple defaults?</strong></summary>
+
+Run `sudo m1ctl profile default` to restore all runtime knobs immediately (or simply reboot — all `m1ctl` runtime changes are volatile). To also remove custom NVRAM `boot-args`, run `sudo nvram -d boot-args` and re-enable SIP in macOS Recovery (`csrutil enable`).
+</details>
 
 ---
 
@@ -169,6 +278,14 @@ Read this before enabling `m1ctl` or modifying `nvram boot-args`:
    - `apfs_obj_cache_size=65536` adds `~128 MiB` wired metadata cache, `serverperfmode=1` increases kernel wired allocations slightly, and `profile high` raises `iogpu.wired_limit_mb` to `6144 MB` (leaving `2 GB` for macOS). If you run heavy RAM + GPU workloads simultaneously on an 8 GB Mac, switch to `balanced` or `default`.
 5. **macOS Version & SoC Compatibility:**
    - Undocumented IOKit `IOUserClient` selectors, `ApplePMGR` / `ApplePMP` / `AppleCLPC` properties, and `iogpu.*` sysctls are private Apple internals and may change across macOS updates or non-M1 SoCs (`M2`/`M3`/`M4`). Verified on **Apple M1 (`T8103`) / macOS 15.7.4 (`24G517`)**.
+
+---
+
+## Contributing
+
+Contributions are welcome — especially compatibility reports, IOKit selector diffs on `M1 Pro/Max`, `M2`, `M3`, `M4`, or newer macOS releases! See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+If you found `apple-m1ctl` or the `findings/` reverse-engineering reports useful, consider giving the repo a **Star** so other Apple Silicon researchers and developers can discover it!
 
 ---
 
