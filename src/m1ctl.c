@@ -277,7 +277,8 @@ static int cmd_pmp_dvfs(void) {
     return 0;
 }
 
-#define PMP_MAX_WATCHDOG_S 315360000ULL /* 10 years: fits signed int32_t & ns*1e9 < INT64_MAX */
+#define PMP_MAX_WATCHDOG_S  86400ULL /* 24h cap: never hold infinite PMP DVFS locks across deep sleep */
+#define PMP_HIGH_WATCHDOG_S 14400ULL /* 4h bounded watchdog for active high-performance sessions */
 
 static int pmp_dvfs_apply_all(const uint64_t *req_min, const uint64_t *req_max, size_t req_cnt, uint64_t timeout_s) {
     if (timeout_s == 0 || timeout_s > PMP_MAX_WATCHDOG_S) {
@@ -714,9 +715,9 @@ static int sysctl_i32_set(const char *name, int val) {
 static int cmd_profile_list(void) {
     printf("Available profiles (run with sudo):\n"
            "  default : Apple stock dynamic DVFS (PCPU/ECPU auto, PMP reset, daemons normal, coalesce=1, noidle=0, IOGPU stock)\n"
-           "  battery : Max battery saver (auto DVFS, CLPC sustainable=on + LPM=6W & therm=8W [no turbo], SOC/DCS=[VMIN..VNOM], daemons->E-core, coalesce=1, lowpri io throttle=1, noidle=0, IOGPU stock)\n"
-           "  medium  : Cool idle + snappy burst (auto DVFS, SOC/DCS=[VNOM..VMAX] persistent, daemons->E-core, coalesce=0, noidle=0, IOGPU stock)\n"
-           "  high    : Max performance (PCPU=3204MHz, ECPU=2064MHz, GameMode=on, SOC/DCS=VMAX, daemons->E-core, coalesce=0, noidle=1, IOGPU collector=off & VRAM=6144MB)\n");
+           "  battery : Max battery saver, sleep-safe (auto DVFS, CLPC sustainable=on + LPM=6W & therm=8W [no turbo], PMP reset, daemons->E-core, coalesce=1, lowpri io throttle=1, noidle=0, IOGPU stock)\n"
+           "  medium  : Cool idle + snappy burst, sleep-safe (auto DVFS, PMP reset, daemons->E-core, coalesce=0, noidle=0, IOGPU stock)\n"
+           "  high    : Max performance (PCPU=3204MHz, ECPU=2064MHz, GameMode=on, SOC/DCS=VMAX [4h watchdog], daemons->E-core, coalesce=0, noidle=1, IOGPU collector=off & VRAM=6144MB)\n");
     return 0;
 }
 
@@ -750,12 +751,7 @@ static int cmd_profile(const char *name) {
         (void)cmd_clpc_policy("sustainable", "on");
         rc |= cmd_clpc_power_target("lpm", "6.0");
         rc |= cmd_clpc_power_target("therm", "8.0");
-        uint64_t mn[4] = { 0, 0, 0, UINT64_MAX };
-        uint64_t mx[4] = { 1, 1, 2, UINT64_MAX };
-        if (pmp_dvfs_apply_all(mn, mx, 3, PMP_MAX_WATCHDOG_S) == 0)
-            printf("ApplePMP DVFS: SOC=[0..1] DCS=[0..1] DISP=[0..2] (VMAX capped, watchdog=%llus)\n", PMP_MAX_WATCHDOG_S);
-        else
-            rc = 1;
+        rc |= pmp_dvfs_reset_internal(1);
         rc |= cmd_isolate(1);
         rc |= sysctl_i32_set("kern.timer.coalescing_enabled", 1);
         rc |= sysctl_i32_set("debug.lowpri_throttle_enabled", 1);
@@ -770,12 +766,7 @@ static int cmd_profile(const char *name) {
         (void)cmd_clpc_policy("sustainable", "off");
         rc |= cmd_clpc_power_target("therm", "reset");
         rc |= cmd_clpc_power_target("lpm", "reset");
-        uint64_t mn[4] = { 1, 1, 0, UINT64_MAX };
-        uint64_t mx[4] = { 2, 2, 2, UINT64_MAX };
-        if (pmp_dvfs_apply_all(mn, mx, 3, PMP_MAX_WATCHDOG_S) == 0)
-            printf("ApplePMP DVFS: SOC=[1..2] DCS=[1..2] DISP=[0..2] (until reset, watchdog=%llus)\n", PMP_MAX_WATCHDOG_S);
-        else
-            rc = 1;
+        rc |= pmp_dvfs_reset_internal(1);
         rc |= cmd_isolate(1);
         rc |= sysctl_i32_set("kern.timer.coalescing_enabled", 0);
         rc |= sysctl_i32_set("debug.lowpri_throttle_enabled", 0);
@@ -793,8 +784,8 @@ static int cmd_profile(const char *name) {
         rc |= cmd_clpc_power_target("lpm", "reset");
         uint64_t mn[4] = { 2, 2, 0, UINT64_MAX };
         uint64_t mx[4] = { 2, 2, 2, UINT64_MAX };
-        if (pmp_dvfs_apply_all(mn, mx, 3, PMP_MAX_WATCHDOG_S) == 0)
-            printf("ApplePMP DVFS: SOC=[2..2] DCS=[2..2] DISP=[0..2] (until reset, watchdog=%llus)\n", PMP_MAX_WATCHDOG_S);
+        if (pmp_dvfs_apply_all(mn, mx, 3, PMP_HIGH_WATCHDOG_S) == 0)
+            printf("ApplePMP DVFS: SOC=[2..2] DCS=[2..2] DISP=[0..2] (auto-resets in %llus for sleep safety)\n", PMP_HIGH_WATCHDOG_S);
         else
             rc = 1;
         rc |= cmd_isolate(1);
@@ -894,7 +885,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[2], "dvfs") == 0) return cmd_pmp_dvfs();
         if (strcmp(argv[2], "dvfs-set") == 0 && argc >= 6)
             return cmd_pmp_dvfs_set(strtoull(argv[3], NULL, 0), strtoull(argv[4], NULL, 0),
-                                    strtoull(argv[5], NULL, 0), argc >= 7 ? strtoull(argv[6], NULL, 0) : PMP_MAX_WATCHDOG_S);
+                                    strtoull(argv[5], NULL, 0), argc >= 7 ? strtoull(argv[6], NULL, 0) : PMP_HIGH_WATCHDOG_S);
         if (strcmp(argv[2], "dvfs-reset") == 0) return cmd_pmp_dvfs_reset();
         if (strcmp(argv[2], "temp-target") == 0 && argc >= 4) return cmd_pmp_temp_target(atof(argv[3]));
     } else if (strcmp(argv[1], "ppm") == 0 && argc >= 3) {
