@@ -1,6 +1,11 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <fcntl.h>
 #include <libproc.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -277,8 +282,10 @@ static int cmd_pmp_dvfs(void) {
     return 0;
 }
 
-#define PMP_MAX_WATCHDOG_S  86400ULL /* 24h cap: never hold infinite PMP DVFS locks across deep sleep */
-#define PMP_HIGH_WATCHDOG_S 14400ULL /* 4h bounded watchdog for active high-performance sessions */
+#define PMP_MAX_WATCHDOG_S      86400ULL /* 24h cap: never hold infinite PMP DVFS locks across deep sleep */
+#define PMP_HIGH_WATCHDOG_S     14400ULL /* 4h bounded watchdog, auto-extended hourly while awake */
+#define PMP_KEEPALIVE_REFRESH_S 3600.0   /* refresh every 1h while awake */
+#define PMP_KEEPALIVE_PIDFILE   "/var/run/m1ctl-pmp.pid"
 
 static int pmp_dvfs_apply_all(const uint64_t *req_min, const uint64_t *req_max, size_t req_cnt, uint64_t timeout_s) {
     if (timeout_s == 0 || timeout_s > PMP_MAX_WATCHDOG_S) {
@@ -356,6 +363,156 @@ static int pmp_dvfs_reset_internal(int ignore_not_active) {
 
 static int cmd_pmp_dvfs_reset(void) {
     return pmp_dvfs_reset_internal(0);
+}
+
+/* ---- 2b. Sleep-Aware ApplePMP Keepalive (auto-extends while awake, releases before sleep) ---- */
+static io_connect_t g_pm_root_port = MACH_PORT_NULL;
+static CFRunLoopRef g_keepalive_rl = NULL;
+
+static int pmp_apply_high_vmax(void) {
+    uint64_t mn[4] = { 2, 2, 0, UINT64_MAX };
+    uint64_t mx[4] = { 2, 2, 2, UINT64_MAX };
+    return pmp_dvfs_apply_all(mn, mx, 3, PMP_HIGH_WATCHDOG_S);
+}
+
+static pid_t pmp_keepalive_get_pid(void) {
+    FILE *f = fopen(PMP_KEEPALIVE_PIDFILE, "r");
+    if (!f) return 0;
+    long pid = 0;
+    if (fscanf(f, "%ld", &pid) != 1 || pid <= 1) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    if (kill((pid_t)pid, 0) != 0) return 0;
+    /* Verify process name matches m1ctl so we never signal a recycled unrelated PID */
+    char name[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    if (proc_name((int)pid, name, sizeof(name)) <= 0 || strncmp(name, "m1ctl", 5) != 0) {
+        return 0;
+    }
+    return (pid_t)pid;
+}
+
+static void pmp_keepalive_stop(void) {
+    pid_t pid = pmp_keepalive_get_pid();
+    if (pid > 1) {
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            if (kill(pid, 0) != 0) break;
+            usleep(25000);
+        }
+    }
+    unlink(PMP_KEEPALIVE_PIDFILE);
+}
+
+static void pmp_keepalive_sigterm(int sig) {
+    (void)sig;
+    if (g_keepalive_rl) CFRunLoopStop(g_keepalive_rl);
+}
+
+static void pmp_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    (void)pmp_apply_high_vmax();
+}
+
+static void pmp_keepalive_sleep_cb(void *refcon, io_service_t svc, natural_t msg_type, void *msg_arg) {
+    (void)refcon; (void)svc;
+    switch (msg_type) {
+        case kIOMessageCanSystemSleep:
+            IOAllowPowerChange(g_pm_root_port, (long)msg_arg);
+            break;
+        case kIOMessageSystemWillSleep:
+            /* Release ApplePMP DVFS lock BEFORE macOS enters sleep to prevent ApplePMP commandSleep deadlock */
+            (void)pmp_dvfs_reset_internal(1);
+            IOAllowPowerChange(g_pm_root_port, (long)msg_arg);
+            break;
+        case kIOMessageSystemHasPoweredOn:
+            /* Automatically re-engage SOC/DCS=VMAX on wake */
+            (void)pmp_apply_high_vmax();
+            break;
+        default:
+            break;
+    }
+}
+
+static int cmd_pmp_keepalive_daemon(void) {
+    if (geteuid() != 0) return 1;
+    setsid();
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+
+    FILE *pf = fopen(PMP_KEEPALIVE_PIDFILE, "w");
+    if (pf) {
+        fprintf(pf, "%d\n", (int)getpid());
+        fclose(pf);
+    }
+
+    g_keepalive_rl = CFRunLoopGetCurrent();
+    signal(SIGTERM, pmp_keepalive_sigterm);
+    signal(SIGINT, pmp_keepalive_sigterm);
+    signal(SIGHUP, SIG_IGN);
+
+    IONotificationPortRef notify_port = NULL;
+    io_object_t notifier = MACH_PORT_NULL;
+    g_pm_root_port = IORegisterForSystemPower(NULL, &notify_port, pmp_keepalive_sleep_cb, &notifier);
+    if (g_pm_root_port != MACH_PORT_NULL && notify_port != NULL) {
+        CFRunLoopAddSource(g_keepalive_rl, IONotificationPortGetRunLoopSource(notify_port), kCFRunLoopCommonModes);
+    }
+
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault,
+        CFAbsoluteTimeGetCurrent() + PMP_KEEPALIVE_REFRESH_S,
+        PMP_KEEPALIVE_REFRESH_S,
+        0, 0, pmp_keepalive_timer_cb, NULL);
+    if (timer) {
+        CFRunLoopAddTimer(g_keepalive_rl, timer, kCFRunLoopCommonModes);
+    }
+
+    CFRunLoopRun();
+
+    if (timer) {
+        CFRunLoopTimerInvalidate(timer);
+        CFRelease(timer);
+    }
+    if (g_pm_root_port != MACH_PORT_NULL) {
+        IODeregisterForSystemPower(&notifier);
+        IOServiceClose(g_pm_root_port);
+        if (notify_port) IONotificationPortDestroy(notify_port);
+    }
+    unlink(PMP_KEEPALIVE_PIDFILE);
+    return 0;
+}
+
+static int pmp_keepalive_start(void) {
+    pmp_keepalive_stop();
+    char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) {
+        fprintf(stderr, "error: could not resolve m1ctl executable path for keepalive\n");
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (pid == 0) {
+        char *argv_child[3] = { exe, "_pmp-keepalive", NULL };
+        execv(exe, argv_child);
+        _exit(127);
+    }
+    /* Wait briefly for child to write pidfile so status sees it immediately */
+    for (int i = 0; i < 20; i++) {
+        if (pmp_keepalive_get_pid() == pid) break;
+        usleep(10000);
+    }
+    printf("ApplePMP Keepalive: active (pid=%d, auto-extends hourly while awake, releases before sleep & restores on wake)\n", (int)pid);
+    return 0;
 }
 
 static int cmd_pmp_temp_target(double celsius) {
@@ -717,7 +874,7 @@ static int cmd_profile_list(void) {
            "  default : Apple stock dynamic DVFS (PCPU/ECPU auto, PMP reset, daemons normal, coalesce=1, noidle=0, IOGPU stock)\n"
            "  battery : Max battery saver, sleep-safe (auto DVFS, CLPC sustainable=on + LPM=6W & therm=8W [no turbo], PMP reset, daemons->E-core, coalesce=1, lowpri io throttle=1, noidle=0, IOGPU stock)\n"
            "  medium  : Cool idle + snappy burst, sleep-safe (auto DVFS, PMP reset, daemons->E-core, coalesce=0, noidle=0, IOGPU stock)\n"
-           "  high    : Max performance (PCPU=3204MHz, ECPU=2064MHz, GameMode=on, SOC/DCS=VMAX [4h watchdog], daemons->E-core, coalesce=0, noidle=1, IOGPU collector=off & VRAM=6144MB)\n");
+           "  high    : Max performance, sleep-safe (PCPU=3204MHz, ECPU=2064MHz, GameMode=on, SOC/DCS=VMAX [auto-extend keepalive + sleep release], daemons->E-core, coalesce=0, noidle=1, IOGPU collector=off & VRAM=6144MB)\n");
     return 0;
 }
 
@@ -730,6 +887,7 @@ static int cmd_profile(const char *name) {
     int rc = 0;
     if (strcmp(name, "default") == 0) {
         printf("[profile: default]\n");
+        pmp_keepalive_stop();
         rc |= cmd_pmgr_fixed_freq("PCPU", 0);
         rc |= cmd_pmgr_fixed_freq("ECPU", 0);
         (void)cmd_clpc_policy("game", "off");
@@ -745,6 +903,7 @@ static int cmd_profile(const char *name) {
         rc |= sysctl_i32_set("iogpu.wired_limit_mb", 0);
     } else if (strcmp(name, "battery") == 0) {
         printf("[profile: battery]\n");
+        pmp_keepalive_stop();
         rc |= cmd_pmgr_fixed_freq("PCPU", 0);
         rc |= cmd_pmgr_fixed_freq("ECPU", 0);
         (void)cmd_clpc_policy("game", "off");
@@ -760,6 +919,7 @@ static int cmd_profile(const char *name) {
         rc |= sysctl_i32_set("iogpu.wired_limit_mb", 0);
     } else if (strcmp(name, "medium") == 0) {
         printf("[profile: medium]\n");
+        pmp_keepalive_stop();
         rc |= cmd_pmgr_fixed_freq("PCPU", 0);
         rc |= cmd_pmgr_fixed_freq("ECPU", 0);
         (void)cmd_clpc_policy("game", "off");
@@ -782,12 +942,12 @@ static int cmd_profile(const char *name) {
             printf("note: CLPC GameMode skipped (needs reboot with amfi_get_out_of_my_way=1)\n");
         rc |= cmd_clpc_power_target("therm", "reset");
         rc |= cmd_clpc_power_target("lpm", "reset");
-        uint64_t mn[4] = { 2, 2, 0, UINT64_MAX };
-        uint64_t mx[4] = { 2, 2, 2, UINT64_MAX };
-        if (pmp_dvfs_apply_all(mn, mx, 3, PMP_HIGH_WATCHDOG_S) == 0)
-            printf("ApplePMP DVFS: SOC=[2..2] DCS=[2..2] DISP=[0..2] (auto-resets in %llus for sleep safety)\n", PMP_HIGH_WATCHDOG_S);
-        else
+        if (pmp_apply_high_vmax() == 0) {
+            printf("ApplePMP DVFS: SOC=[2..2] DCS=[2..2] DISP=[0..2] (watchdog=%llus)\n", PMP_HIGH_WATCHDOG_S);
+            rc |= pmp_keepalive_start();
+        } else {
             rc = 1;
+        }
         rc |= cmd_isolate(1);
         rc |= sysctl_i32_set("kern.timer.coalescing_enabled", 0);
         rc |= sysctl_i32_set("debug.lowpri_throttle_enabled", 0);
@@ -808,13 +968,17 @@ static int cmd_status(void) {
     sysctl_i32_get("debug.noidle", &noidle);
     sysctl_i32_get("iogpu.disable_wired_collector", &gpu_dwc);
     sysctl_i32_get("iogpu.wired_limit_mb", &gpu_wlim);
+    pid_t kp = pmp_keepalive_get_pid();
     printf("XNU / IOGPU Sysctls:\n"
            "  kern.timer.coalescing_enabled = %d\n"
            "  debug.lowpri_throttle_enabled = %d\n"
            "  debug.noidle                  = %d\n"
            "  iogpu.disable_wired_collector = %d\n"
-           "  iogpu.wired_limit_mb          = %d\n",
-           tc, lpt, noidle, gpu_dwc, gpu_wlim);
+           "  iogpu.wired_limit_mb          = %d\n"
+           "  pmp_sleep_safe_keepalive      = %s",
+           tc, lpt, noidle, gpu_dwc, gpu_wlim, kp > 0 ? "active" : "inactive");
+    if (kp > 0) printf(" (pid=%d)\n", (int)kp);
+    else printf("\n");
 
     io_service_t clpc = find_service("AppleCLPC");
     if (clpc) {
@@ -867,7 +1031,9 @@ static void usage(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 1; }
-    if (strcmp(argv[1], "profile") == 0) {
+    if (strcmp(argv[1], "_pmp-keepalive") == 0) {
+        return cmd_pmp_keepalive_daemon();
+    } else if (strcmp(argv[1], "profile") == 0) {
         return argc >= 3 ? cmd_profile(argv[2]) : cmd_profile_list();
     } else if (strcmp(argv[1], "isolate") == 0) {
         if (argc < 3 || strcmp(argv[2], "status") == 0) return cmd_isolate(-1);

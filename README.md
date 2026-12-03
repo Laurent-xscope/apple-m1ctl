@@ -156,7 +156,7 @@ sudo m1ctl profile default   # Restore Apple stock behavior
 
 | Profile | CPU (`PCPU` / `ECPU`) | `ApplePMP` (`SOC` / `DCS`) | `CLPC` | `XNU` / `IOGPU` | Background Daemons |
 |---|---|---|---|---|---|
-| **`high`** | Fixed `3204` / `2064 MHz` | `VMAX` (`[2..2]`, **4h bounded watchdog**) | `GameMode=on`, `sustainable=off`, targets `255 W` | `coalesce=0`, `noidle=1`, `disable_wired_collector=1`, `wired_limit_mb=6144` | Pinned to E-cores (`PRIO_DARWIN_BG`) |
+| **`high`** | Fixed `3204` / `2064 MHz` | `VMAX` (`[2..2]`, **sleep-safe auto-extend keepalive**) | `GameMode=on`, `sustainable=off`, targets `255 W` | `coalesce=0`, `noidle=1`, `disable_wired_collector=1`, `wired_limit_mb=6144` | Pinned to E-cores (`PRIO_DARWIN_BG`) |
 | **`medium`** | Dynamic DVFS | Reset (`[0..2]`, **sleep-safe**) | `GameMode=off`, `sustainable=off`, targets `255 W` | `coalesce=0`, `noidle=0`, IOGPU stock | Pinned to E-cores (`PRIO_DARWIN_BG`) |
 | **`battery`** | Dynamic DVFS (no turbo spikes) | Reset (`[0..2]`, **sleep-safe**) | `GameMode=off`, `sustainable=on`, `LPM=6 W`, `Therm=8 W` | `coalesce=1`, `lowpri_throttle=1`, `noidle=0`, IOGPU stock | Pinned to E-cores (`PRIO_DARWIN_BG`) |
 | **`default`** | Dynamic DVFS | Reset (`[0..2]`, **sleep-safe**) | `GameMode=off`, `sustainable=off`, targets `255 W` | `coalesce=1`, `lowpri_throttle=0`, `noidle=0`, IOGPU stock | Normal |
