@@ -1040,6 +1040,30 @@ static int cmd_pmgr_fixed_freq(const char *domain, uint32_t mhz) {
 /* ---- 7. Background Daemon E-Core Isolation & Profiles ---- */
 #define M1CTL_PROC_FLAG_DARWINBG 0x10000U
 
+static char g_extra_daemons[128][96];
+static size_t g_extra_daemons_cnt = 0;
+static int g_extra_daemons_loaded = 0;
+
+static void load_extra_daemons_once(void) {
+    if (g_extra_daemons_loaded) return;
+    g_extra_daemons_loaded = 1;
+    FILE *f = fopen("/etc/m1ctl-isolate.conf", "r");
+    if (!f) return;
+    char line[128];
+    while (g_extra_daemons_cnt < 128 && fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\0' || *p == '\n' || *p == '\r') continue;
+        size_t l = strcspn(p, "\r\n \t");
+        if (l == 0) continue;
+        if (l >= sizeof(g_extra_daemons[0])) l = sizeof(g_extra_daemons[0]) - 1;
+        memcpy(g_extra_daemons[g_extra_daemons_cnt], p, l);
+        g_extra_daemons[g_extra_daemons_cnt][l] = '\0';
+        g_extra_daemons_cnt++;
+    }
+    fclose(f);
+}
+
 static int is_noisy_daemon(const char *comm) {
     static const char *const exact[] = {
         "mds", "mds_stores", "mdworker", "mdworker_shared", "corespotlightd", "spotlightknowledged", "mdsync",
@@ -1054,7 +1078,20 @@ static int is_noisy_daemon(const char *comm) {
     for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
         if (strcmp(comm, exact[i]) == 0) return 1;
     }
-    return strncmp(comm, "mdworker", 8) == 0;
+    if (strncmp(comm, "mdworker", 8) == 0) return 1;
+
+    load_extra_daemons_once();
+    for (size_t i = 0; i < g_extra_daemons_cnt; i++) {
+        if (g_extra_daemons[i][0] == '*') {
+            /* Suffix match e.g. *Subscriber */
+            const char *suf = g_extra_daemons[i] + 1;
+            size_t sl = strlen(suf), cl = strlen(comm);
+            if (sl > 0 && cl >= sl && strcmp(comm + cl - sl, suf) == 0) return 1;
+        } else if (strcmp(comm, g_extra_daemons[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int isolate_run(int mode, int quiet, int *out_bg, int *out_total, int *out_changed) {
@@ -1076,8 +1113,14 @@ static int isolate_run(int mode, int quiet, int *out_bg, int *out_total, int *ou
         if (pids[i] <= 1) continue;
         struct proc_bsdinfo bi = {0};
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) <= 0) continue;
-        const char *cname = bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm;
-        if (!is_noisy_daemon(cname) && !is_noisy_daemon(bi.pbi_comm)) continue;
+        char pathbuf[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        const char *base = NULL;
+        if (proc_pidpath(pids[i], pathbuf, sizeof(pathbuf)) > 0) {
+            const char *slash = strrchr(pathbuf, '/');
+            base = slash ? slash + 1 : pathbuf;
+        }
+        const char *cname = base && base[0] ? base : (bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm);
+        if (!is_noisy_daemon(cname) && !is_noisy_daemon(bi.pbi_name) && !is_noisy_daemon(bi.pbi_comm)) continue;
         matched++;
         int is_bg = (bi.pbi_flags & M1CTL_PROC_FLAG_DARWINBG) != 0;
         if (mode < 0) {
@@ -1770,6 +1813,161 @@ int m1_reset_pmp_dvfs_quiet(char *msg_buf, size_t msg_sz) {
     return 1;
 }
 
+/* ---- 10b. Deep Sleep (Hibernate 25 + Reset Before Sleep + Auto-Restore on Wake) ---- */
+static io_connect_t g_ds_root_port = MACH_PORT_NULL;
+static CFRunLoopRef g_ds_rl = NULL;
+static char g_ds_restore_profile[32] = {0};
+
+static void deepsleep_cb(void *refcon, io_service_t svc, natural_t msg_type, void *msg_arg) {
+    (void)refcon; (void)svc;
+    switch (msg_type) {
+        case kIOMessageCanSystemSleep:
+            IOAllowPowerChange(g_ds_root_port, (long)msg_arg);
+            break;
+        case kIOMessageSystemWillSleep:
+            IOAllowPowerChange(g_ds_root_port, (long)msg_arg);
+            break;
+        case kIOMessageSystemHasPoweredOn:
+            /* Restore normal fast-wake hibernatemode=3 and re-apply previous profile */
+            (void)system("/usr/bin/pmset -a hibernatemode 3 >/dev/null 2>&1");
+            if (g_ds_restore_profile[0] &&
+                strcmp(g_ds_restore_profile, "default") != 0 &&
+                strcmp(g_ds_restore_profile, "custom") != 0 &&
+                strcmp(g_ds_restore_profile, "none") != 0) {
+                usleep(500000); /* brief settle after wake */
+                (void)cmd_profile(g_ds_restore_profile);
+            }
+            if (g_ds_rl) CFRunLoopStop(g_ds_rl);
+            break;
+        default:
+            break;
+    }
+}
+
+static void deepsleep_trigger_timer_cb(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    /* Engage true deep sleep (RAM -> SSD, 0 W) and force immediate sleep */
+    (void)system("/usr/bin/pmset -a hibernatemode 25 standby 1 ttyskeepawake 0 >/dev/null 2>&1");
+    (void)system("/usr/bin/pmset sleepnow >/dev/null 2>&1");
+}
+
+static int cmd_deepsleep_watcher(const char *restore_profile) {
+    if (geteuid() != 0) return 1;
+    setsid();
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+
+    snprintf(g_ds_restore_profile, sizeof(g_ds_restore_profile), "%s", restore_profile ? restore_profile : "none");
+    g_ds_rl = CFRunLoopGetCurrent();
+    signal(SIGHUP, SIG_IGN);
+
+    IONotificationPortRef notify_port = NULL;
+    io_object_t notifier = MACH_PORT_NULL;
+    g_ds_root_port = IORegisterForSystemPower(NULL, &notify_port, deepsleep_cb, &notifier);
+    if (g_ds_root_port == MACH_PORT_NULL || notify_port == NULL) {
+        (void)system("/usr/bin/pmset sleepnow >/dev/null 2>&1");
+        return 1;
+    }
+    CFRunLoopAddSource(g_ds_rl, IONotificationPortGetRunLoopSource(notify_port), kCFRunLoopCommonModes);
+
+    /* Fire sleep 200ms after runloop starts so wake notification is guaranteed registered */
+    CFRunLoopTimerRef t = CFRunLoopTimerCreate(
+        kCFAllocatorDefault,
+        CFAbsoluteTimeGetCurrent() + 0.2,
+        0, 0, 0, deepsleep_trigger_timer_cb, NULL);
+    if (t) CFRunLoopAddTimer(g_ds_rl, t, kCFRunLoopCommonModes);
+
+    CFRunLoopRun();
+
+    if (t) {
+        CFRunLoopTimerInvalidate(t);
+        CFRelease(t);
+    }
+    IODeregisterForSystemPower(&notifier);
+    IOServiceClose(g_ds_root_port);
+    IONotificationPortDestroy(notify_port);
+    return 0;
+}
+
+static int cmd_deepsleep(int restore_on_wake) {
+    if (geteuid() != 0) {
+        fprintf(stderr, "%s✗%s 'm1ctl deepsleep' requires sudo (run: sudo m1ctl deepsleep)\n", C_RED, C_RESET);
+        return 1;
+    }
+    M1TelemetrySnapshot s;
+    m1_collect_snapshot(&s, 50);
+    const char *prev = (restore_on_wake && s.active_profile[0]) ? s.active_profile : "none";
+
+    printf("%s⚡%s Preparing true deep sleep (hibernatemode=25)...\n", C_CYAN, C_RESET);
+    if (restore_on_wake && strcmp(prev, "default") != 0 && strcmp(prev, "custom") != 0) {
+        printf("  %s•%s Saved active profile: %s%s%s (will auto-restore on wake)\n",
+               C_CYAN, C_RESET, C_MAGENTA, prev, C_RESET);
+    } else {
+        printf("  %s•%s Wake mode: stay on %sdefault%s\n", C_CYAN, C_RESET, C_GREEN, C_RESET);
+    }
+
+    /* Reset all hardware/kernel tweaks to cool sleep-safe defaults BEFORE sleeping */
+    (void)cmd_profile("default");
+
+    char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) {
+        fprintf(stderr, "%s✗%s could not resolve executable path\n", C_RED, C_RESET);
+        return 1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 1; }
+    if (pid == 0) {
+        char *argv_child[4] = { exe, "_deepsleep-watch", (char *)prev, NULL };
+        execv(exe, argv_child);
+        _exit(127);
+    }
+    printf("  %s✓%s Entering deep sleep now...\n", C_GREEN, C_RESET);
+    return 0;
+}
+
+int m1_deepsleep_quiet(int restore_on_wake, char *msg_buf, size_t msg_sz) {
+    if (geteuid() != 0) {
+        snprintf(msg_buf, msg_sz, "Deep Sleep requires sudo (run: sudo m1ctl)");
+        return 1;
+    }
+    M1TelemetrySnapshot s;
+    m1_collect_snapshot(&s, 50);
+    const char *prev = (restore_on_wake && s.active_profile[0]) ? s.active_profile : "none";
+
+    char tmp[128];
+    (void)m1_apply_profile_quiet("default", tmp, sizeof(tmp));
+
+    char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    uint32_t sz = (uint32_t)sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) {
+        snprintf(msg_buf, msg_sz, "Deep Sleep failed: could not resolve executable path");
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(msg_buf, msg_sz, "Deep Sleep failed: fork error");
+        return 1;
+    }
+    if (pid == 0) {
+        char *argv_child[4] = { exe, "_deepsleep-watch", (char *)prev, NULL };
+        execv(exe, argv_child);
+        _exit(127);
+    }
+    if (restore_on_wake && strcmp(prev, "default") != 0 && strcmp(prev, "custom") != 0) {
+        snprintf(msg_buf, msg_sz, "Entering 0W Deep Sleep (will restore '%s' on wake)...", prev);
+    } else {
+        snprintf(msg_buf, msg_sz, "Entering 0W Deep Sleep (hibernatemode=25)...");
+    }
+    return 0;
+}
+
 /* ---- 11. Styled Status Command ---- */
 static int cmd_status(void) {
     M1TelemetrySnapshot s;
@@ -1855,6 +2053,7 @@ static void usage(void) {
 
     printf("%sUpdates & Options:%s\n", C_BOLD, C_RESET);
     printf("  m1ctl update [--check]          Check or install latest GitHub / Homebrew release\n");
+    printf("  sudo m1ctl deepsleep [--default] Reset to cool stock, force true deep sleep (hibernatemode=25), auto-restore profile on wake\n");
     printf("  m1ctl --version | -V            Print version\n");
     printf("  --no-color                      Disable ANSI colors (also respects NO_COLOR)\n\n");
 }
@@ -1880,7 +2079,7 @@ int main(int argc, char **argv) {
     argv = n_argv;
 
     /* Non-blocking background update check (6h TTL cache) */
-    if (argc < 2 || strcmp(argv[1], "_pmp-keepalive") != 0) {
+    if (argc < 2 || (strcmp(argv[1], "_pmp-keepalive") != 0 && strcmp(argv[1], "_deepsleep-watch") != 0)) {
         m1_spawn_bg_update_check();
     }
 
@@ -1905,6 +2104,11 @@ int main(int argc, char **argv) {
         rc = cmd_update(check_only);
     } else if (strcmp(argv[1], "_pmp-keepalive") == 0) {
         rc = cmd_pmp_keepalive_daemon();
+    } else if (strcmp(argv[1], "_deepsleep-watch") == 0) {
+        rc = cmd_deepsleep_watcher(argc >= 3 ? argv[2] : "none");
+    } else if (strcmp(argv[1], "deepsleep") == 0) {
+        int restore = !(argc >= 3 && (strcmp(argv[2], "--default") == 0 || strcmp(argv[2], "--no-restore") == 0));
+        rc = cmd_deepsleep(restore);
     } else if (strcmp(argv[1], "profile") == 0) {
         rc = argc >= 3 ? cmd_profile(argv[2]) : cmd_profile_list();
     } else if (strcmp(argv[1], "isolate") == 0) {

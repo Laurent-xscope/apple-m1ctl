@@ -206,7 +206,7 @@ static uint64_t now_ms(void) {
 
 /* ---- TUI State ---- */
 #define HIST_LEN 28
-#define NUM_DASH_ACTIONS 8
+#define NUM_DASH_ACTIONS 9
 #define NUM_TUNE_ITEMS   7
 
 typedef struct {
@@ -384,6 +384,7 @@ static void render_tab_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, con
         "Toggle AC Charge Bypass",
         "Toggle E-Core Daemon Isolation",
         "Reset ApplePMP Fabric DVFS",
+        "Deep Sleep (0W Hibernate)",
         "Check / Install Update"
     };
     const char *descs[NUM_DASH_ACTIONS] = {
@@ -394,6 +395,7 @@ static void render_tab_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, con
         charge_desc,
         iso_desc,
         "Unlock SOC/DCS/DISP back to stock defaults & stop keepalive",
+        "Reset to stock, force hibernate=25 now, auto-restore profile on wake",
         "Query GitHub Releases / upgrade via Homebrew Cask"
     };
 
@@ -573,7 +575,8 @@ static void handle_dash_enter(TuiState *st, const M1TelemetrySnapshot *s) {
         case 4: rc = m1_set_charge_quiet(!s->charge_bypass, st->toast, sizeof(st->toast)); break;
         case 5: rc = m1_set_isolate_quiet(s->isolate_bg == 0, st->toast, sizeof(st->toast)); break;
         case 6: rc = m1_reset_pmp_dvfs_quiet(st->toast, sizeof(st->toast)); break;
-        case 7: {
+        case 7: rc = m1_deepsleep_quiet(1, st->toast, sizeof(st->toast)); break;
+        case 8: {
             tui_restore_term();
             printf("\n");
             (void)cmd_update(0);

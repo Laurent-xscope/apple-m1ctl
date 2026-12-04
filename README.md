@@ -207,6 +207,7 @@ m1ctl isolate status              # Check background daemons pinned to E-cores
 
 ### Fine-Grained Controls (Bounds-Checked & Reversible)
 ```bash
+sudo m1ctl deepsleep [--default]                                  # Reset to cool stock, force 0W hibernate=25, auto-restore profile on wake
 sudo m1ctl charge <status|bypass|normal>                          # Native AC bypass charging (AppleSMC CHTE / CH0B)
 sudo m1ctl pmgr fixed-freq <SOC|ECPU|DCS|PCPU|ANE|DISP> <mhz|0>   # 0 unlocks dynamic DVFS
 sudo m1ctl clpc policy <game|sustainable|hip|tasking> <get|on|off>
@@ -214,7 +215,7 @@ sudo m1ctl clpc power-target <therm|hip|lpm> <watts|reset>        # Clamped [4.0
 m1ctl pmp dvfs-set <domain> <min_state> <max_state> [timeout_s]   # Atomic multi-domain pack
 m1ctl pmp dvfs-reset
 m1ctl pmp temp-target <celsius>                                   # Clamped [60.0, 105.0] C
-sudo m1ctl isolate <on|off>                                       # Pin/unpin noisy Apple daemons to E-cores
+sudo m1ctl isolate <on|off>                                       # Pin/unpin noisy Apple daemons to E-cores (extra names via /etc/m1ctl-isolate.conf)
 ```
 
 ---

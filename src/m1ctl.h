@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define M1CTL_VERSION    "1.4.0"
+#define M1CTL_VERSION    "1.5.0"
 #define M1CTL_REPO       "Laurent-xscope/apple-m1ctl"
 #define M1CTL_TAP_CASK   "laurent-xscope/tap/m1ctl"
 
@@ -128,6 +128,7 @@ int  m1_set_clpc_policy_quiet(const char *name, int on, char *msg_buf, size_t ms
 int  m1_set_clpc_target_quiet(const char *kind, double watts, int reset, char *msg_buf, size_t msg_sz);
 int  m1_set_pmp_temp_quiet(double celsius, char *msg_buf, size_t msg_sz);
 int  m1_reset_pmp_dvfs_quiet(char *msg_buf, size_t msg_sz);
+int  m1_deepsleep_quiet(int restore_on_wake, char *msg_buf, size_t msg_sz);
 
 /* ---- Update Checker & Self-Updater ---- */
 int  m1_semver_gt(const char *remote, const char *local);
