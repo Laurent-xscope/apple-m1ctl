@@ -127,6 +127,22 @@ sudo nvram boot-args="amfi_get_out_of_my_way=1 -v apfs_specread_threads=8 apfs_o
 
 ## Quick Start
 
+### Option A: Homebrew Cask (Recommended — 1-command install & upgrade)
+```bash
+brew install --cask laurent-xscope/tap/m1ctl
+
+# Upgrade anytime when a new release drops:
+brew upgrade --cask m1ctl
+# or directly from inside the CLI / TUI:
+m1ctl update
+```
+
+### Option B: cURL One-Liner (Prebuilt arm64 binary)
+```bash
+curl -fsSL https://raw.githubusercontent.com/Laurent-xscope/apple-m1ctl/main/install.sh | bash
+```
+
+### Option C: Build from Source
 ```bash
 git clone https://github.com/Laurent-xscope/apple-m1ctl.git
 cd apple-m1ctl
@@ -135,7 +151,18 @@ make install
 
 This compiles `bin/m1ctl`, `bin/m1ctl-ent`, and `bin/m1ctl-root` (`-arch arm64 -O2 -Wall -Wextra -Werror`), ad-hoc signs them, and symlinks `m1ctl` into `/opt/homebrew/bin` (or `/usr/local/bin`).
 
-Verify everything with a read-only check:
+### Interactive TUI (Zero Flags Needed)
+Run `m1ctl` with no arguments (or `sudo m1ctl` for full write controls) to open the live native C11 TUI dashboard:
+```bash
+m1ctl           # Interactive TUI (read-only; press 's' inside to elevate with sudo)
+sudo m1ctl      # Interactive TUI with full profile, charge, isolation & fine-tune controls
+```
+- **Tab `1` (Dashboard):** Live Package/CPU/GPU/ANE/DRAM wattage bars, rolling power sparkline, Peak Die Temp, XNU/IOGPU/CLPC/PMP/SMC status, and keyboard-driven quick actions (`↑`/`↓` + `Enter`).
+- **Tab `2` (Power & Sensors):** Full `libIOReport` rail meters, all 12 `AppleSMC` die/chassis temp bars, and `ApplePPM` CPMS snapshot.
+- **Tab `3` (Fine-Tune):** Interactive steppers (`←`/`→` + `Enter`) for `PMGR` fixed-freq (`PCPU`/`ECPU`), `CLPC` power targets & policies, and `PMP` die temp target.
+- **Auto-Update Banner:** Non-blocking cached check against GitHub Releases (`u` to update, or `m1ctl update --check`).
+
+Verify everything with a read-only CLI check:
 ```bash
 m1ctl status
 ./scripts/audit_power_knobs.sh
@@ -226,9 +253,12 @@ All controls in `m1ctl` are derived from direct static/dynamic reverse engineeri
 | [07b-iogpu-family.md](findings/07b-iogpu-family.md) | `com.apple.iokit.IOGPUFamily` (8 writable `iogpu.*` sysctls, `iogpu_debug` bitmask, GART wired collector) |
 
 ### Repository Layout
-- [`src/m1ctl.c`](src/m1ctl.c) — Core C11 controller (zero external dependencies beyond Apple SDK frameworks)
-- [`src/m1ctl_dispatch.c`](src/m1ctl_dispatch.c) — AMFI-aware launcher (`m1ctl-ent` vs `m1ctl-root`)
+- [`src/m1ctl.c`](src/m1ctl.c) — Core C11 controller, styled ANSI CLI & self-updater (zero external dependencies beyond Apple SDK frameworks)
+- [`src/m1ctl_tui.c`](src/m1ctl_tui.c) — Native C11 zero-flicker interactive TUI (dashboard, live telemetry, fine-tune controls)
+- [`src/m1ctl_dispatch.c`](src/m1ctl_dispatch.c) — Relocatable AMFI-aware launcher (`m1ctl-ent` vs `m1ctl-root`)
 - [`src/entitlements.plist`](src/entitlements.plist) — Private Apple IOKit/CLPC/SMC/PMP/PPM entitlements
+- [`Casks/m1ctl.rb`](Casks/m1ctl.rb) — Homebrew Cask manifest (prebuilt arm64 + `livecheck` + postflight ad-hoc codesign)
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) — Automated `macos-15` arm64 release & Homebrew Tap bump
 - [`scripts/audit_power_knobs.sh`](scripts/audit_power_knobs.sh) — Read-only live system audit script
 
 ---

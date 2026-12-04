@@ -1,4 +1,5 @@
 bin/
+dist/
 _tmp/
 *.i64
 *.idb
