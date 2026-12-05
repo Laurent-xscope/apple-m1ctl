@@ -1,6 +1,13 @@
-# `m1ctl` — Apple Silicon Power, Thermal, Clock & Scheduler Control (`v1.6.0`)
+# `m1ctl` — Apple Silicon Power, Thermal, Clock & Scheduler Control (`v1.7.0`)
 
 `m1ctl` is a zero-dependency C11 userspace CLI + interactive TUI for Apple Silicon Macs (`M1` through `M4`, Base / Pro / Max / Ultra, laptops and desktops). It dynamically discovers your machine's `IODeviceTree` DVFS tables, `ApplePMGR` clock domains, `AppleCLPC` package power limits, `ApplePMP` domains, `AppleSMC` sensors/fans, and `AGX` GPU state via native IOKit, `IOReport`, and `sysctl` — no kernel extensions or external libraries required.
+
+## Highlights in v1.7.0
+
+- **`profile ultra` (AC-Locked Sprint Mode)**: Builds on `profile high` with 7 coordinated sprint levers (including a `105 °C` thermal ceiling target, burst power/scheduler tuning, and extended XNU/APFS controls). Requires AC power (**AC-only lock**; blocked when running on battery) and performs an **instant unplug downgrade to `profile high`** if AC power is disconnected.
+- **Process & Command Boosting (`boost`)**: `sudo m1ctl boost [--ultra] [--pid <pid> | <cmd>]` applies burst tuning scoped to an existing `--pid <pid>` or a wrapped `<cmd>` (with optional `--ultra` sprint mode when on AC).
+- **Rainbow Ultra TUI & Extended Telemetry**: `m1ctl tui` adds `Profile: Ultra (Max Burst + 105C + AC Lock)` at the top of the Dashboard and renders both the row (including `[ACTIVE]`) and header `Profile:ULTRA` badge with animated rainbow ANSI cycling, displays clear AC/battery status (`BYPASSED (AC)` / `NORMAL (AC)` / `ON BATTERY`), and surfaces `cluster_pd` (`kern.suspend_cluster_powerdown`) in Tab 4 (`PMP & Sysctls`).
+- **Expanded Power-Knob Audit**: `scripts/audit_power_knobs.sh` now also audits `kern.suspend_cluster_powerdown` and `vfs.generic.apfs.unwritten_freeze_threshold`.
 
 ## Highlights in v1.6.0
 
@@ -28,10 +35,15 @@ make all
 sudo ./bin/m1ctl tui
 
 # Apply profiles
+sudo ./bin/m1ctl profile ultra    # AC-locked max burst (7 sprint levers + 105C; auto-downgrades to high on unplug)
 sudo ./bin/m1ctl profile high     # Max clocks, AGX P-State, keepalive, low-latency XNU sysctls
 sudo ./bin/m1ctl profile medium   # Balanced performance + low-jitter sysctls
 sudo ./bin/m1ctl profile default  # Restore macOS defaults & stop keepalive
 sudo ./bin/m1ctl profile battery  # Eco power-saving limits
+
+# Boost a running PID or command
+sudo ./bin/m1ctl boost --pid <pid>
+sudo ./bin/m1ctl boost --ultra -- <cmd>
 ```
 
 ## CLI Reference
@@ -39,8 +51,9 @@ sudo ./bin/m1ctl profile battery  # Eco power-saving limits
 | Command | Description |
 |---|---|
 | `m1ctl status` | Full system, CPU domain, XNU/APFS, GPU, fan, CLPC, PMP, SMC & keepalive snapshot |
-| `m1ctl tui` | Interactive ANSI/VT100 live dashboard (`[1-4]` views, arrows/hjkl to adjust) |
-| `m1ctl profile <high\|medium\|default\|battery>` | Apply or restore coordinated power, clock, GPU, and scheduler profile |
+| `m1ctl tui` | Interactive ANSI/VT100 live dashboard (`[1-4]` views, arrows/hjkl to adjust, rainbow `ULTRA` UI) |
+| `m1ctl profile <ultra\|high\|medium\|default\|battery>` | Apply or restore coordinated power, clock, GPU, and scheduler profile (`ultra` is AC-locked) |
+| `m1ctl boost [--ultra] [--pid <pid> \| <cmd>]` | Boost an existing process PID or run a command under elevated performance (`--ultra` on AC) |
 | `m1ctl gpu <status\|purge\|pstate\|wired>` | Inspect AGX stats, purge idle VRAM, toggle P-State, or set wired limit |
 | `m1ctl fan <status\|auto\|rpm>` | Inspect fans or set manual RPM / auto curve on active-cooled Macs |
 | `m1ctl pmgr <list\|fixed-freq>` | List `ApplePMGR` domains or lock CPU domain frequency (`0` = Auto) |

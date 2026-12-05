@@ -1,6 +1,7 @@
 #include "m1ctl.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOCFUnserialize.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -12,6 +13,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <pthread/qos.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
@@ -24,6 +26,14 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern int proc_rlimit_control(pid_t pid, int flavor, void *arg);
+#ifndef RLIMIT_WAKEUPS_MONITOR
+#define RLIMIT_WAKEUPS_MONITOR 0x1
+#endif
+#ifndef WAKEMON_DISABLE
+#define WAKEMON_DISABLE 0x02
+#endif
 
 int g_use_color = 1;
 
@@ -57,10 +67,21 @@ static int clpc_policy_raw(const char *name, const char *action, uint64_t *out_s
 static int clpc_power_target_raw(const char *kind, double watts, int reset, uint32_t *out_q8_24);
 static int pmgr_fixed_freq_raw(const char *domain, uint32_t mhz, uint32_t *out_actual_mhz);
 static int pmp_dvfs_reset_internal(int ignore_not_active, int quiet);
+static int pmp_apply_vmax_ex(int include_disp);
 static int pmp_apply_high_vmax(void);
+static int pmp_set_temp_target_raw(double celsius);
+static int pmp_fast_die_raw(int enable);
 static int smc_read_raw(const char *key4, uint8_t *buf, uint32_t *out_size, uint32_t *out_type);
 static int smc_write_raw(const char *key4, const uint8_t *data, uint32_t size, int quiet);
+static int smc_read_charge_status(int *out_bypass, char *out_key, size_t key_sz, uint32_t *out_raw);
+static int smc_set_charge_raw(int bypass, int quiet, char *out_key, size_t key_sz);
 static int agx_pstate_raw(uint32_t op, uint32_t level, uint32_t *out_val, io_connect_t *keep_conn);
+static int agx_set_fast_die_temp_raw(int celsius);
+static int set_fans_impl(const char *mode_or_rpm, int quiet, char *msg_buf, size_t msg_sz);
+static int sysctl_i32_set_q(const char *name, int val, int quiet);
+static int sysctl_i64_set_q(const char *name, int64_t val, int quiet);
+static int detect_has_battery(void);
+static int m1_is_ac_connected(int has_battery);
 
 /* ---- Strict Numeric & Token Helpers ---- */
 static int parse_u64_strict(const char *s, uint64_t *out) {
@@ -167,6 +188,63 @@ static void print_bar(double val, double max_val, int width, const char *col) {
     printf("%s", C_DIM);
     for (int i = filled; i < width; i++) fputs("░", stdout);
     printf("%s", C_RESET);
+}
+
+void m1_format_rainbow_phase(const char *text, char *out, size_t out_sz, int bold, int phase) {
+    if (!out || out_sz == 0) return;
+    if (!text) text = "";
+    if (!g_use_color) {
+        snprintf(out, out_sz, "%s", text);
+        return;
+    }
+
+    static const int palette[8] = {196, 208, 226, 46, 51, 39, 129, 201};
+    const char *rst = "\033[0m";
+    const size_t rst_len = 4;
+    if (out_sz <= rst_len) {
+        out[0] = '\0';
+        return;
+    }
+
+    size_t limit = out_sz - 1 - rst_len;
+    size_t pos = 0;
+    if (bold) {
+        const char *bld = "\033[1m";
+        const size_t bld_len = 4;
+        if (pos + bld_len <= limit) {
+            memcpy(out + pos, bld, bld_len);
+            pos += bld_len;
+        }
+    }
+
+    unsigned int idx = 0;
+    unsigned int ph = (unsigned int)phase;
+    for (const unsigned char *p = (const unsigned char *)text; *p;) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t') {
+            if (pos + 1 > limit) break;
+            out[pos++] = (char)c;
+            p++;
+            continue;
+        }
+        size_t clen = 1;
+        if ((c & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) clen = 2;
+        else if ((c & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) clen = 3;
+        else if ((c & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) clen = 4;
+
+        char seg[32];
+        int n = snprintf(seg, sizeof(seg), "\033[38;5;%dm%.*s",
+                         palette[(idx + ph) & 7U], (int)clen, (const char *)p);
+        if (n <= 0 || pos + (size_t)n > limit) break;
+        memcpy(out + pos, seg, (size_t)n);
+        pos += (size_t)n;
+        idx++;
+        p += clen;
+    }
+
+    memcpy(out + pos, rst, rst_len);
+    pos += rst_len;
+    out[pos] = '\0';
 }
 
 /* ---- IOKit Helpers ---- */
@@ -288,6 +366,60 @@ static void read_pmgr_fixed_freq_from_reg(const char *domain, uint32_t *out_mhz)
     IOObjectRelease(svc);
 }
 
+static int detect_has_battery(void) {
+    int has_batt = 0;
+    io_registry_entry_t prod = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product");
+    if (prod) {
+        CFTypeRef bb = IORegistryEntryCreateCFProperty(prod, CFSTR("builtin-battery"), kCFAllocatorDefault, 0);
+        if (bb) {
+            if (CFGetTypeID(bb) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)bb) >= 4) {
+                uint32_t v = 0;
+                memcpy(&v, CFDataGetBytePtr((CFDataRef)bb), 4);
+                if (v != 0) has_batt = 1;
+            } else if (CFGetTypeID(bb) == CFNumberGetTypeID()) {
+                int v = 0;
+                CFNumberGetValue((CFNumberRef)bb, kCFNumberIntType, &v);
+                if (v != 0) has_batt = 1;
+            }
+            CFRelease(bb);
+        }
+        IOObjectRelease(prod);
+    }
+    if (!has_batt) {
+        io_service_t batt = find_service("AppleSmartBattery");
+        if (batt) {
+            has_batt = 1;
+            IOObjectRelease(batt);
+        }
+    }
+    return has_batt;
+}
+
+static int m1_is_ac_connected(int has_battery) {
+    if (!has_battery) return 1;
+    io_service_t svc = find_service("AppleSmartBattery");
+    if (!svc) return 1;
+
+    int connected = 0;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("ExternalConnected"), kCFAllocatorDefault, 0);
+    if (!prop) {
+        prop = IORegistryEntryCreateCFProperty(svc, CFSTR("AppleRawExternalConnected"), kCFAllocatorDefault, 0);
+    }
+    if (prop) {
+        if (CFGetTypeID(prop) == CFBooleanGetTypeID()) {
+            connected = CFBooleanGetValue((CFBooleanRef)prop) ? 1 : 0;
+        } else if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+            int v = 0;
+            if (CFNumberGetValue((CFNumberRef)prop, kCFNumberIntType, &v)) {
+                connected = (v != 0) ? 1 : 0;
+            }
+        }
+        CFRelease(prop);
+    }
+    IOObjectRelease(svc);
+    return connected;
+}
+
 static void discover_topology(M1TelemetrySnapshot *s) {
     uint64_t mem_bytes = 0;
     size_t sz = sizeof(mem_bytes);
@@ -298,31 +430,7 @@ static void discover_topology(M1TelemetrySnapshot *s) {
     }
 
     /* Detect built-in battery (laptops vs Mac mini / Mac Studio / iMac / Mac Pro) */
-    s->has_battery = 0;
-    io_registry_entry_t prod = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product");
-    if (prod) {
-        CFTypeRef bb = IORegistryEntryCreateCFProperty(prod, CFSTR("builtin-battery"), kCFAllocatorDefault, 0);
-        if (bb) {
-            if (CFGetTypeID(bb) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)bb) >= 4) {
-                uint32_t v = 0;
-                memcpy(&v, CFDataGetBytePtr((CFDataRef)bb), 4);
-                if (v != 0) s->has_battery = 1;
-            } else if (CFGetTypeID(bb) == CFNumberGetTypeID()) {
-                int v = 0;
-                CFNumberGetValue((CFNumberRef)bb, kCFNumberIntType, &v);
-                if (v != 0) s->has_battery = 1;
-            }
-            CFRelease(bb);
-        }
-        IOObjectRelease(prod);
-    }
-    if (!s->has_battery) {
-        io_service_t batt = find_service("AppleSmartBattery");
-        if (batt) {
-            s->has_battery = 1;
-            IOObjectRelease(batt);
-        }
-    }
+    s->has_battery = detect_has_battery();
 
     /* Walk IODeviceTree:/arm-io for pmgr* nodes to decode perf-domains + voltage-states */
     s->cpu_domain_count = 0;
@@ -487,17 +595,21 @@ static int clpc_xml_rpc(const char *xml_in, char **out_xml, size_t *out_len) {
     io_connect_t conn = MACH_PORT_NULL;
     if (open_uc_quiet("AppleCLPC", 0, &conn) != KERN_SUCCESS) return -1;
 
-    size_t out_sz = 1048576; /* 1 MiB max per 05a-clpc-abi.md */
-    char *xml_out = calloc(1, out_sz);
+    const size_t buf_cap = 1048576; /* 1 MiB max per 05a-clpc-abi.md */
+    char *xml_out = calloc(1, buf_cap);
     if (!xml_out) { IOServiceClose(conn); return -2; }
 
+    size_t out_sz = 1048575;
     kern_return_t kr = IOConnectCallStructMethod(conn, 0, xml_in, strlen(xml_in) + 1, xml_out, &out_sz);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) {
         free(xml_out);
         return (int)kr;
     }
+    if (out_sz >= buf_cap) out_sz = buf_cap - 1;
+    xml_out[out_sz] = '\0';
     while (out_sz > 0 && xml_out[out_sz - 1] == '\0') out_sz--;
+    xml_out[out_sz] = '\0';
     *out_xml = xml_out;
     *out_len = out_sz;
     return 0;
@@ -564,11 +676,9 @@ static int cmd_clpc_tg_list(void) {
                 C_RED, C_RESET, (unsigned)rc);
         return 1;
     }
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)xml_out, (CFIndex)out_sz);
+    (void)out_sz;
+    CFTypeRef plist = IOCFUnserialize(xml_out, kCFAllocatorDefault, 0, NULL);
     free(xml_out);
-    if (!data) return 1;
-    CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
-    CFRelease(data);
     if (!plist || CFGetTypeID(plist) != CFArrayGetTypeID()) {
         if (plist) CFRelease(plist);
         fprintf(stderr, "%s✗%s unexpected threadGroup response\n", C_RED, C_RESET);
@@ -589,12 +699,129 @@ static int cmd_clpc_tg_list(void) {
         if (gid_n && CFGetTypeID(gid_n) == CFNumberGetTypeID()) CFNumberGetValue(gid_n, kCFNumberSInt64Type, &gid);
         if (name_s && CFGetTypeID(name_s) == CFStringGetTypeID()) CFStringGetCString(name_s, nbuf, sizeof(nbuf), kCFStringEncodingUTF8);
         if (type_s && CFGetTypeID(type_s) == CFStringGetTypeID()) CFStringGetCString(type_s, tbuf, sizeof(tbuf), kCFStringEncodingUTF8);
-        printf("  %-10lld %s%-12s%s %s\n", (long long)gid,
+        printf("  %-10llu %s%-12s%s %s\n", (unsigned long long)(uint64_t)gid,
                strcmp(tbuf, "Efficient") == 0 ? C_DIM : (strcmp(tbuf, "Critical") == 0 ? C_MAGENTA : C_CYAN),
                tbuf, C_RESET, nbuf);
     }
     CFRelease(plist);
     return 0;
+}
+
+static int clpc_unclamp_all_thread_groups(int quiet) {
+    char *xml_out = NULL;
+    size_t out_sz = 0;
+    int rc = clpc_xml_rpc("<dict><key>method</key><string>listThreadGroups</string></dict>", &xml_out, &out_sz);
+    if (rc != 0 || !xml_out) {
+        free(xml_out);
+        if (!quiet) {
+            printf("  %s!%s CLPC threadGroupPowerLimit skipped (needs amfi_get_out_of_my_way=1)\n", C_YELLOW, C_RESET);
+        }
+        return 1;
+    }
+    (void)out_sz;
+    CFTypeRef plist = IOCFUnserialize(xml_out, kCFAllocatorDefault, 0, NULL);
+    free(xml_out);
+    if (!plist || CFGetTypeID(plist) != CFArrayGetTypeID()) {
+        if (plist) CFRelease(plist);
+        return 1;
+    }
+
+    CFArrayRef arr = (CFArrayRef)plist;
+    CFIndex n = CFArrayGetCount(arr);
+    size_t cap = 64, cnt = 0;
+    uint64_t *gids = malloc(cap * sizeof(uint64_t));
+    if (!gids) {
+        CFRelease(plist);
+        return 1;
+    }
+
+    for (CFIndex i = 0; i < n; i++) {
+        CFDictionaryRef d = CFArrayGetValueAtIndex(arr, i);
+        if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+        CFNumberRef gid_n = CFDictionaryGetValue(d, CFSTR("group_id"));
+        CFStringRef type_s = CFDictionaryGetValue(d, CFSTR("type"));
+        if (!gid_n || CFGetTypeID(gid_n) != CFNumberGetTypeID()) continue;
+        if (!type_s || CFGetTypeID(type_s) != CFStringGetTypeID()) continue;
+        char tbuf[32] = "";
+        if (!CFStringGetCString(type_s, tbuf, sizeof(tbuf), kCFStringEncodingUTF8)) continue;
+        if (strcmp(tbuf, "Normal") != 0 && strcmp(tbuf, "Efficient") != 0) continue;
+
+        int64_t gid = 0;
+        if (!CFNumberGetValue(gid_n, kCFNumberSInt64Type, &gid)) continue;
+        if (cnt == cap) {
+            cap *= 2;
+            uint64_t *tmp = realloc(gids, cap * sizeof(uint64_t));
+            if (!tmp) {
+                free(gids);
+                CFRelease(plist);
+                return 1;
+            }
+            gids = tmp;
+        }
+        gids[cnt++] = (uint64_t)gid;
+    }
+    CFRelease(plist);
+
+    if (cnt == 0) {
+        free(gids);
+        return 0;
+    }
+
+    const size_t batch = 256;
+    int any_err = 0;
+    for (size_t off = 0; off < cnt; off += batch) {
+        size_t bcnt = cnt - off;
+        if (bcnt > batch) bcnt = batch;
+        size_t xml_cap = 128 + bcnt * 112;
+        char *xml_in = malloc(xml_cap);
+        if (!xml_in) {
+            free(gids);
+            return 1;
+        }
+        int hn = snprintf(xml_in, xml_cap,
+                          "<dict><key>method</key><string>threadGroupPowerLimit</string>"
+                          "<key>params</key><array>");
+        if (hn < 0 || (size_t)hn >= xml_cap) {
+            free(xml_in);
+            free(gids);
+            return 1;
+        }
+        size_t pos = (size_t)hn;
+        for (size_t i = 0; i < bcnt; i++) {
+            int en = snprintf(xml_in + pos, xml_cap - pos,
+                              "<dict><key>group_id</key><integer>%llu</integer><key>enable</key><false/></dict>",
+                              (unsigned long long)gids[off + i]);
+            if (en < 0 || pos + (size_t)en >= xml_cap) {
+                free(xml_in);
+                free(gids);
+                return 1;
+            }
+            pos += (size_t)en;
+        }
+        int fn = snprintf(xml_in + pos, xml_cap - pos, "</array></dict>");
+        if (fn < 0 || pos + (size_t)fn >= xml_cap) {
+            free(xml_in);
+            free(gids);
+            return 1;
+        }
+
+        char *resp = NULL;
+        size_t resp_len = 0;
+        int rpc_rc = clpc_xml_rpc(xml_in, &resp, &resp_len);
+        free(xml_in);
+        free(resp);
+        if (rpc_rc != 0) any_err = 1;
+    }
+
+    if (!quiet) {
+        if (!any_err) {
+            printf("  %s✓%s CLPC thread groups unclamped (%zu Normal/Efficient groups)\n", C_GREEN, C_RESET, cnt);
+        } else {
+            printf("  %s!%s CLPC thread groups unclamp partial (%zu Normal/Efficient groups)\n", C_YELLOW, C_RESET, cnt);
+        }
+    }
+    free(gids);
+    return any_err ? 1 : 0;
 }
 
 static int cmd_clpc_tg_limit(const char *gid_str, const char *on_off) {
@@ -833,6 +1060,7 @@ static int cmd_pmp_dvfs(void) {
 #define PMP_HIGH_WATCHDOG_S     14400ULL
 #define PMP_KEEPALIVE_REFRESH_S 3600.0
 #define PMP_KEEPALIVE_PIDFILE   "/var/run/m1ctl-pmp.pid"
+#define M1CTL_ULTRA_STATEFILE   "/var/run/m1ctl-ultra.state"
 
 static int pmp_dvfs_apply_all(const uint64_t *req_min, const uint64_t *req_max, size_t req_cnt, uint64_t timeout_s) {
     if (timeout_s == 0 || timeout_s > PMP_MAX_WATCHDOG_S) {
@@ -931,7 +1159,7 @@ static int cmd_pmp_dvfs_reset(void) {
     return pmp_dvfs_reset_internal(0, 0);
 }
 
-static int pmp_apply_high_vmax(void) {
+static int pmp_apply_vmax_ex(int include_disp) {
     io_connect_t conn = MACH_PORT_NULL;
     int is_v2 = 0;
     if (open_pmp_uc(&conn, &is_v2) != KERN_SUCCESS) return 1;
@@ -959,7 +1187,7 @@ static int pmp_apply_high_vmax(void) {
         cnt = 3;
         if (IOConnectCallScalarMethod(conn, sel_nst, &d, 1, st, &cnt) != KERN_SUCCESS || st[0] == 0) continue;
         uint64_t vmax = st[0] - 1;
-        if (strncmp(dname, "DISP", 4) == 0) {
+        if (!include_disp && strncmp(dname, "DISP", 4) == 0) {
             rmin[d] = 0;
             rmax[d] = vmax;
         } else {
@@ -971,12 +1199,20 @@ static int pmp_apply_high_vmax(void) {
     return pmp_dvfs_apply_all(rmin, rmax, (size_t)num_domains, PMP_HIGH_WATCHDOG_S);
 }
 
+static int pmp_apply_high_vmax(void) {
+    return pmp_apply_vmax_ex(0);
+}
+
 /* ---- 2b. Sleep-Aware ApplePMP + AGX P-State Keepalive ---- */
 static io_connect_t g_pm_root_port = MACH_PORT_NULL;
 static io_connect_t g_keepalive_agx_conn = MACH_PORT_NULL;
 static CFRunLoopRef g_keepalive_rl = NULL;
+static CFRunLoopTimerRef g_keepalive_ac_timer = NULL;
 static int g_keepalive_sigpipe[2] = { -1, -1 };
 static int g_keepalive_hold_gpu = 1;
+static int g_keepalive_is_ultra = 0;
+static int g_keepalive_auto_bypass = 0;
+static int g_keepalive_has_battery = 0;
 
 static void write_pidfile_owned(const char *path) {
     FILE *pf = fopen(path, "w");
@@ -1038,26 +1274,88 @@ static void pmp_keepalive_stop(void) {
         }
     }
     unlink(PMP_KEEPALIVE_PIDFILE);
+    unlink(M1CTL_ULTRA_STATEFILE);
 }
 
-static void pmp_keepalive_sigterm(int sig) {
-    (void)sig;
+static void downgrade_ultra_to_high_inplace(void) {
+    if (!g_keepalive_is_ultra) return;
+    g_keepalive_is_ultra = 0;
+    unlink(M1CTL_ULTRA_STATEFILE);
+
+    if (g_keepalive_ac_timer) {
+        CFRunLoopTimerInvalidate(g_keepalive_ac_timer);
+        CFRelease(g_keepalive_ac_timer);
+        g_keepalive_ac_timer = NULL;
+    }
+
+    if (g_keepalive_auto_bypass) {
+        (void)smc_set_charge_raw(0, 1, NULL, 0);
+        g_keepalive_auto_bypass = 0;
+    }
+
+    (void)set_fans_impl("auto", 1, NULL, 0);
+    (void)pmp_apply_vmax_ex(0);
+    (void)pmp_fast_die_raw(0);
+    (void)agx_set_fast_die_temp_raw(95);
+
+    (void)sysctl_i32_set_q("kern.suspend_cluster_powerdown", 0, 1);
+    (void)sysctl_i32_set_q("kern.ulock_adaptive_spin_usecs", 80, 1);
+    (void)sysctl_i32_set_q("kern.wq_stalled_window_usecs", 50, 1);
+    (void)sysctl_i32_set_q("kern.wq_reduce_pool_window_usecs", 30000000, 1);
+    (void)sysctl_i32_set_q("vfs.generic.apfs.oc_dirty_threshold", 16384, 1);
+    (void)sysctl_i64_set_q("vfs.generic.apfs.unwritten_freeze_threshold", 4294967296LL, 1);
+}
+
+static void pmp_keepalive_sighandler(int sig) {
     if (g_keepalive_sigpipe[1] >= 0) {
-        char b = 1;
+        char b = (sig == SIGUSR1) ? 'U' : 'T';
         (void)write(g_keepalive_sigpipe[1], &b, 1);
     }
 }
 
 static void pmp_keepalive_pipe_cb(CFFileDescriptorRef f, CFOptionFlags callBackTypes, void *info) {
-    (void)f; (void)callBackTypes; (void)info;
-    char buf[16];
-    while (read(g_keepalive_sigpipe[0], buf, sizeof(buf)) > 0) {}
-    if (g_keepalive_rl) CFRunLoopStop(g_keepalive_rl);
+    (void)callBackTypes; (void)info;
+    char buf[64];
+    int do_stop = 0;
+    int do_downgrade = 0;
+    ssize_t n;
+    while ((n = read(g_keepalive_sigpipe[0], buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == 'T') do_stop = 1;
+            else if (buf[i] == 'U') do_downgrade = 1;
+        }
+    }
+    if (do_downgrade && !do_stop && g_keepalive_is_ultra) {
+        downgrade_ultra_to_high_inplace();
+    }
+    if (do_stop) {
+        if (g_keepalive_rl) CFRunLoopStop(g_keepalive_rl);
+    } else if (f) {
+        CFFileDescriptorEnableCallBacks(f, kCFFileDescriptorReadCallBack);
+    }
 }
 
 static void pmp_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
     (void)timer; (void)info;
-    (void)pmp_apply_high_vmax();
+    (void)pmp_apply_vmax_ex(g_keepalive_is_ultra);
+    if (g_keepalive_is_ultra) {
+        (void)pmp_set_temp_target_raw(105.0);
+        (void)agx_set_fast_die_temp_raw(105);
+    }
+}
+
+static void pmp_keepalive_ac_poll_cb(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    if (g_keepalive_is_ultra && !m1_is_ac_connected(g_keepalive_has_battery)) {
+        downgrade_ultra_to_high_inplace();
+    }
+}
+
+static void pmp_keepalive_batt_cb(void *refcon, io_service_t service, uint32_t msg_type, void *msg_arg) {
+    (void)refcon; (void)service; (void)msg_type; (void)msg_arg;
+    if (g_keepalive_is_ultra && !m1_is_ac_connected(g_keepalive_has_battery)) {
+        downgrade_ultra_to_high_inplace();
+    }
 }
 
 static void pmp_keepalive_sleep_cb(void *refcon, io_service_t svc, natural_t msg_type, void *msg_arg) {
@@ -1076,7 +1374,15 @@ static void pmp_keepalive_sleep_cb(void *refcon, io_service_t svc, natural_t msg
             IOAllowPowerChange(g_pm_root_port, (long)msg_arg);
             break;
         case kIOMessageSystemHasPoweredOn:
-            (void)pmp_apply_high_vmax();
+            if (g_keepalive_is_ultra && !m1_is_ac_connected(g_keepalive_has_battery)) {
+                downgrade_ultra_to_high_inplace();
+            } else {
+                (void)pmp_apply_vmax_ex(g_keepalive_is_ultra);
+                if (g_keepalive_is_ultra) {
+                    (void)pmp_set_temp_target_raw(105.0);
+                    (void)agx_set_fast_die_temp_raw(105);
+                }
+            }
             if (g_keepalive_hold_gpu) {
                 (void)agx_pstate_raw(1, 3, NULL, &g_keepalive_agx_conn);
             }
@@ -1086,7 +1392,7 @@ static void pmp_keepalive_sleep_cb(void *refcon, io_service_t svc, natural_t msg
     }
 }
 
-static int cmd_pmp_keepalive_daemon(int hold_gpu) {
+static int cmd_pmp_keepalive_daemon(int hold_gpu, int is_ultra, int auto_bypass) {
     if (geteuid() != 0) return 1;
     setsid();
     int devnull = open("/dev/null", O_RDWR);
@@ -1098,8 +1404,21 @@ static int cmd_pmp_keepalive_daemon(int hold_gpu) {
     }
     close_inherited_fds();
 
-    write_pidfile_owned(PMP_KEEPALIVE_PIDFILE);
     g_keepalive_hold_gpu = hold_gpu;
+    g_keepalive_is_ultra = is_ultra;
+    g_keepalive_auto_bypass = auto_bypass;
+    g_keepalive_has_battery = detect_has_battery();
+
+    if (is_ultra) {
+        FILE *sf = fopen(M1CTL_ULTRA_STATEFILE, "w");
+        if (sf) {
+            fprintf(sf, "auto_bypass=%d\n", auto_bypass ? 1 : 0);
+            fclose(sf);
+        }
+    } else {
+        unlink(M1CTL_ULTRA_STATEFILE);
+    }
+    write_pidfile_owned(PMP_KEEPALIVE_PIDFILE);
 
     if (pipe(g_keepalive_sigpipe) == 0) {
         fcntl(g_keepalive_sigpipe[0], F_SETFL, O_NONBLOCK);
@@ -1109,10 +1428,11 @@ static int cmd_pmp_keepalive_daemon(int hold_gpu) {
     g_keepalive_rl = CFRunLoopGetCurrent();
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = pmp_keepalive_sigterm;
+    sa.sa_handler = pmp_keepalive_sighandler;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
     signal(SIGHUP, SIG_IGN);
 
     CFFileDescriptorRef fdref = NULL;
@@ -1137,6 +1457,24 @@ static int cmd_pmp_keepalive_daemon(int hold_gpu) {
         CFRunLoopAddSource(g_keepalive_rl, IONotificationPortGetRunLoopSource(notify_port), kCFRunLoopCommonModes);
     }
 
+    IONotificationPortRef batt_port = NULL;
+    io_object_t batt_notifier = MACH_PORT_NULL;
+    if (g_keepalive_has_battery) {
+        io_service_t batt_svc = find_service("AppleSmartBattery");
+        if (batt_svc != MACH_PORT_NULL) {
+            batt_port = IONotificationPortCreate(kIOMainPortDefault);
+            if (batt_port) {
+                CFRunLoopSourceRef bsrc = IONotificationPortGetRunLoopSource(batt_port);
+                if (bsrc) CFRunLoopAddSource(g_keepalive_rl, bsrc, kCFRunLoopCommonModes);
+                if (IOServiceAddInterestNotification(batt_port, batt_svc, kIOGeneralInterest,
+                                                     pmp_keepalive_batt_cb, NULL, &batt_notifier) != KERN_SUCCESS) {
+                    batt_notifier = MACH_PORT_NULL;
+                }
+            }
+            IOObjectRelease(batt_svc);
+        }
+    }
+
     CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
         kCFAllocatorDefault,
         CFAbsoluteTimeGetCurrent() + PMP_KEEPALIVE_REFRESH_S,
@@ -1146,12 +1484,28 @@ static int cmd_pmp_keepalive_daemon(int hold_gpu) {
         CFRunLoopAddTimer(g_keepalive_rl, timer, kCFRunLoopCommonModes);
     }
 
+    if (is_ultra) {
+        g_keepalive_ac_timer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault,
+            CFAbsoluteTimeGetCurrent() + 1.0,
+            1.0,
+            0, 0, pmp_keepalive_ac_poll_cb, NULL);
+        if (g_keepalive_ac_timer) {
+            CFRunLoopAddTimer(g_keepalive_rl, g_keepalive_ac_timer, kCFRunLoopCommonModes);
+        }
+    }
+
     CFRunLoopRun();
 
     if (g_keepalive_agx_conn != MACH_PORT_NULL) {
         (void)agx_pstate_raw(1, 4, NULL, &g_keepalive_agx_conn);
         IOServiceClose(g_keepalive_agx_conn);
         g_keepalive_agx_conn = MACH_PORT_NULL;
+    }
+    if (g_keepalive_ac_timer) {
+        CFRunLoopTimerInvalidate(g_keepalive_ac_timer);
+        CFRelease(g_keepalive_ac_timer);
+        g_keepalive_ac_timer = NULL;
     }
     if (timer) {
         CFRunLoopTimerInvalidate(timer);
@@ -1161,16 +1515,26 @@ static int cmd_pmp_keepalive_daemon(int hold_gpu) {
         IODeregisterForSystemPower(&notifier);
         IOServiceClose(g_pm_root_port);
         if (notify_port) IONotificationPortDestroy(notify_port);
+        g_pm_root_port = MACH_PORT_NULL;
+    }
+    if (batt_notifier != MACH_PORT_NULL) {
+        IOObjectRelease(batt_notifier);
+    }
+    if (batt_port) {
+        IONotificationPortDestroy(batt_port);
     }
     if (fdsrc) { CFRunLoopSourceInvalidate(fdsrc); CFRelease(fdsrc); }
     if (fdref) { CFFileDescriptorInvalidate(fdref); CFRelease(fdref); }
     if (g_keepalive_sigpipe[0] >= 0) close(g_keepalive_sigpipe[0]);
     if (g_keepalive_sigpipe[1] >= 0) close(g_keepalive_sigpipe[1]);
+    if (g_keepalive_is_ultra) {
+        unlink(M1CTL_ULTRA_STATEFILE);
+    }
     unlink_pidfile_if_owned(PMP_KEEPALIVE_PIDFILE);
     return 0;
 }
 
-static int pmp_keepalive_start(int quiet, int hold_gpu) {
+static int pmp_keepalive_start(int quiet, int hold_gpu, int is_ultra, int auto_bypass) {
     pmp_keepalive_stop();
     char exe[PROC_PIDPATHINFO_MAXSIZE] = {0};
     uint32_t sz = (uint32_t)sizeof(exe);
@@ -1188,7 +1552,14 @@ static int pmp_keepalive_start(int quiet, int hold_gpu) {
     if (pid == 0) {
         pid_t gpid = fork();
         if (gpid == 0) {
-            char *argv_child[4] = { exe, "_pmp-keepalive", hold_gpu ? "gpu" : "nogpu", NULL };
+            char *argv_child[6] = {
+                exe,
+                "_pmp-keepalive",
+                hold_gpu ? "gpu" : "nogpu",
+                is_ultra ? "ultra" : "high",
+                auto_bypass ? "1" : "0",
+                NULL
+            };
             execv(exe, argv_child);
             _exit(127);
         }
@@ -1208,10 +1579,29 @@ static int pmp_keepalive_start(int quiet, int hold_gpu) {
         return 1;
     }
     if (!quiet) {
-        printf("  %s✓%s ApplePMP Keepalive active (pid=%d, sleep-safe auto-extend%s)\n",
-               C_GREEN, C_RESET, (int)alive, hold_gpu ? " + AGX P-state" : "");
+        printf("  %s✓%s ApplePMP Keepalive active (pid=%d, mode=%s, sleep-safe auto-extend%s)\n",
+               C_GREEN, C_RESET, (int)alive, is_ultra ? "ultra" : "high",
+               hold_gpu ? " + AGX P-state" : "");
     }
     return 0;
+}
+
+static int pmp_set_temp_target_raw(double celsius) {
+    if (!isfinite(celsius) || celsius < 60.0 || celsius > 105.0) return -1;
+    io_connect_t conn = MACH_PORT_NULL;
+    if (open_uc_quiet("ApplePMP", 0, &conn) != KERN_SUCCESS) return -2;
+    uint64_t centi = (uint64_t)(uint32_t)(int32_t)llround(celsius * 100.0);
+    kern_return_t kr = IOConnectCallScalarMethod(conn, 12, &centi, 1, NULL, 0);
+    IOServiceClose(conn);
+    return (kr == KERN_SUCCESS) ? 0 : (int)kr;
+}
+
+static int pmp_fast_die_raw(int enable) {
+    io_connect_t conn = MACH_PORT_NULL;
+    if (open_uc_quiet("ApplePMP", 0, &conn) != KERN_SUCCESS) return -1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, enable ? 10 : 11, NULL, 0, NULL, 0);
+    IOServiceClose(conn);
+    return (kr == KERN_SUCCESS) ? 0 : (int)kr;
 }
 
 static int cmd_pmp_temp_target(double celsius) {
@@ -1219,17 +1609,18 @@ static int cmd_pmp_temp_target(double celsius) {
         fprintf(stderr, "%s✗%s temp-target clamped to [60.0, 105.0] C for safety\n", C_RED, C_RESET);
         return 1;
     }
-    io_connect_t conn = MACH_PORT_NULL;
-    if (open_uc("ApplePMP", 0, &conn) != KERN_SUCCESS) return 1;
-    uint64_t centi = (uint64_t)(int32_t)llround(celsius * 100.0);
-    kern_return_t kr = IOConnectCallScalarMethod(conn, 12, &centi, 1, NULL, 0);
-    IOServiceClose(conn);
-    if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "%s✗%s ApplePMP sel 12 failed: 0x%08x\n", C_RED, C_RESET, kr);
+    int rc = pmp_set_temp_target_raw(celsius);
+    if (rc == -2) {
+        fprintf(stderr, "%s✗%s IOService 'ApplePMP' open failed\n", C_RED, C_RESET);
         return 1;
     }
+    if (rc != 0) {
+        fprintf(stderr, "%s✗%s ApplePMP sel 12 failed: 0x%08x\n", C_RED, C_RESET, (unsigned)rc);
+        return 1;
+    }
+    long long centi = llround(celsius * 100.0);
     printf("  %s✓%s ApplePMP LifetimeServoDieTempTarget = %s%.2f °C%s (%lld centi-C)\n",
-           C_GREEN, C_RESET, C_CYAN, celsius, C_RESET, (long long)(int32_t)centi);
+           C_GREEN, C_RESET, C_CYAN, celsius, C_RESET, centi);
     return 0;
 }
 
@@ -1241,12 +1632,13 @@ static int cmd_pmp_fast_die(const char *mode) {
         fprintf(stderr, "usage: m1ctl pmp fast-die <on|off>\n");
         return 1;
     }
-    io_connect_t conn = MACH_PORT_NULL;
-    if (open_uc("ApplePMP", 0, &conn) != KERN_SUCCESS) return 1;
-    kern_return_t kr = IOConnectCallScalarMethod(conn, on ? 10 : 11, NULL, 0, NULL, 0);
-    IOServiceClose(conn);
-    if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "%s✗%s ApplePMP fast-die %s failed: 0x%08x\n", C_RED, C_RESET, mode, kr);
+    int rc = pmp_fast_die_raw(on);
+    if (rc == -1) {
+        fprintf(stderr, "%s✗%s IOService 'ApplePMP' open failed\n", C_RED, C_RESET);
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr, "%s✗%s ApplePMP fast-die %s failed: 0x%08x\n", C_RED, C_RESET, mode, (unsigned)rc);
         return 1;
     }
     printf("  %s✓%s ApplePMP FastDieController -> %s%s%s\n",
@@ -1647,29 +2039,89 @@ static void collect_smc_sensors(M1TelemetrySnapshot *s) {
     }
 }
 
-static int cmd_charge(const char *mode) {
+static int smc_read_charge_status(int *out_bypass, char *out_key, size_t key_sz, uint32_t *out_raw) {
     uint8_t buf[32] = {0};
     uint32_t sz = 0;
-    int use_chte = (smc_read_raw("CHTE", buf, &sz, NULL) == 0 && sz == 4);
-    int use_ch0b = (!use_chte && smc_read_raw("CH0B", buf, &sz, NULL) == 0 && sz == 1);
+    if (smc_read_raw("CHTE", buf, &sz, NULL) == 0 && sz == 4) {
+        uint32_t v = 0;
+        memcpy(&v, buf, 4);
+        if (out_bypass) *out_bypass = (v != 0);
+        if (out_key && key_sz > 0) snprintf(out_key, key_sz, "CHTE");
+        if (out_raw) *out_raw = v;
+        return 0;
+    }
+    if (smc_read_raw("CH0B", buf, &sz, NULL) == 0 && sz == 1) {
+        if (out_bypass) *out_bypass = (buf[0] != 0);
+        if (out_key && key_sz > 0) snprintf(out_key, key_sz, "CH0B");
+        if (out_raw) *out_raw = (uint32_t)buf[0];
+        return 0;
+    }
+    return -1;
+}
 
-    if (!use_chte && !use_ch0b) {
+static int smc_set_charge_raw(int bypass, int quiet, char *out_key, size_t key_sz) {
+    uint8_t buf[32] = {0};
+    uint32_t sz = 0;
+    int want = (bypass != 0);
+
+    if (smc_read_raw("CHTE", buf, &sz, NULL) == 0 && sz == 4) {
+        if (out_key && key_sz > 0) snprintf(out_key, key_sz, "CHTE");
+        uint32_t val = want ? 1U : 0U;
+        uint8_t w[4];
+        memcpy(w, &val, 4);
+        if (smc_write_raw("CHTE", w, 4, quiet) != 0) return 1;
+        uint8_t rb[32] = {0};
+        uint32_t rsz = 0;
+        if (smc_read_raw("CHTE", rb, &rsz, NULL) != 0 || rsz != 4) {
+            if (!quiet) fprintf(stderr, "%s✗%s CHTE readback failed\n", C_RED, C_RESET);
+            return 1;
+        }
+        uint32_t rv = 0;
+        memcpy(&rv, rb, 4);
+        if ((rv != 0) != want) {
+            if (!quiet) fprintf(stderr, "%s✗%s CHTE write rejected by SMC (readback=%u)\n", C_RED, C_RESET, rv);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (smc_read_raw("CH0B", buf, &sz, NULL) == 0 && sz == 1) {
+        if (out_key && key_sz > 0) snprintf(out_key, key_sz, "CH0B");
+        uint8_t v = want ? 0x02 : 0x00;
+        if (smc_write_raw("CH0B", &v, 1, quiet) != 0) return 1;
+        (void)smc_write_raw("CH0C", &v, 1, 1);
+        uint8_t rb[32] = {0};
+        uint32_t rsz = 0;
+        if (smc_read_raw("CH0B", rb, &rsz, NULL) == 0 && rsz == 1 && (rb[0] != 0) != want) {
+            if (!quiet) fprintf(stderr, "%s✗%s CH0B write rejected by SMC (readback=0x%02x)\n", C_RED, C_RESET, rb[0]);
+            return 1;
+        }
+        return 0;
+    }
+
+    return -2;
+}
+
+static int cmd_charge(const char *mode) {
+    int cur_bypass = 0;
+    char key[8] = {0};
+    uint32_t raw_val = 0;
+    if (smc_read_charge_status(&cur_bypass, key, sizeof(key), &raw_val) != 0) {
         fprintf(stderr, "%s✗%s no battery charge control SMC key ('CHTE'/'CH0B') found on this Mac\n", C_YELLOW, C_RESET);
         return 1;
     }
 
     if (strcmp(mode, "status") == 0) {
-        if (use_chte) {
-            uint32_t v = 0; memcpy(&v, buf, 4);
+        if (strcmp(key, "CHTE") == 0) {
             printf("  %s•%s AppleSMC Charging Control (CHTE): %s%s%s (u32=%u)\n",
-                   C_CYAN, C_RESET, v != 0 ? C_YELLOW : C_GREEN,
-                   v != 0 ? "BYPASS / charging inhibited (running on AC)" : "NORMAL / charging enabled",
-                   C_RESET, v);
+                   C_CYAN, C_RESET, cur_bypass ? C_YELLOW : C_GREEN,
+                   cur_bypass ? "BYPASS / charging inhibited (running on AC)" : "NORMAL / charging enabled",
+                   C_RESET, raw_val);
         } else {
             printf("  %s•%s AppleSMC Charging Control (CH0B): %s%s%s (u8=0x%02x)\n",
-                   C_CYAN, C_RESET, buf[0] != 0 ? C_YELLOW : C_GREEN,
-                   buf[0] != 0 ? "BYPASS / charging inhibited (running on AC)" : "NORMAL / charging enabled",
-                   C_RESET, buf[0]);
+                   C_CYAN, C_RESET, cur_bypass ? C_YELLOW : C_GREEN,
+                   cur_bypass ? "BYPASS / charging inhibited (running on AC)" : "NORMAL / charging enabled",
+                   C_RESET, (unsigned)(raw_val & 0xffU));
         }
         return 0;
     }
@@ -1688,38 +2140,18 @@ static int cmd_charge(const char *mode) {
         return 1;
     }
 
-    if (use_chte) {
-        uint32_t val = want_bypass ? 1U : 0U;
-        uint8_t w[4]; memcpy(w, &val, 4);
-        if (smc_write_raw("CHTE", w, 4, 0) != 0) return 1;
-        uint8_t rb[32] = {0}; uint32_t rsz = 0;
-        if (smc_read_raw("CHTE", rb, &rsz, NULL) != 0 || rsz != 4) {
-            fprintf(stderr, "%s✗%s CHTE readback failed\n", C_RED, C_RESET);
-            return 1;
-        }
-        uint32_t rv = 0; memcpy(&rv, rb, 4);
-        if ((rv != 0) != want_bypass) {
-            fprintf(stderr, "%s✗%s CHTE write rejected by SMC (readback=%u)\n", C_RED, C_RESET, rv);
-            return 1;
-        }
+    if (smc_set_charge_raw(want_bypass, 0, key, sizeof(key)) != 0) return 1;
+    if (strcmp(key, "CHTE") == 0) {
         printf("  %s✓%s AppleSMC CHTE = %u → %s%s%s\n",
-               C_GREEN, C_RESET, rv, rv ? C_YELLOW : C_GREEN,
-               rv != 0 ? "BYPASS charging ON (direct AC power)" : "NORMAL charging ON", C_RESET);
-        return 0;
+               C_GREEN, C_RESET, want_bypass ? 1U : 0U, want_bypass ? C_YELLOW : C_GREEN,
+               want_bypass ? "BYPASS charging ON (direct AC power)" : "NORMAL charging ON", C_RESET);
     } else {
         uint8_t v = want_bypass ? 0x02 : 0x00;
-        if (smc_write_raw("CH0B", &v, 1, 0) != 0) return 1;
-        (void)smc_write_raw("CH0C", &v, 1, 1);
-        uint8_t rb[32] = {0}; uint32_t rsz = 0;
-        if (smc_read_raw("CH0B", rb, &rsz, NULL) == 0 && rsz == 1 && (rb[0] != 0) != want_bypass) {
-            fprintf(stderr, "%s✗%s CH0B write rejected by SMC (readback=0x%02x)\n", C_RED, C_RESET, rb[0]);
-            return 1;
-        }
         printf("  %s✓%s AppleSMC CH0B/CH0C = 0x%02x → %s%s%s\n",
                C_GREEN, C_RESET, v, want_bypass ? C_YELLOW : C_GREEN,
                want_bypass ? "BYPASS charging ON (direct AC power)" : "NORMAL charging ON", C_RESET);
-        return 0;
     }
+    return 0;
 }
 
 static int cmd_smc_sensors(void) {
@@ -2173,6 +2605,28 @@ static int agx_set_clpc_deadline_effort(uint32_t q16) {
     return (kr == KERN_SUCCESS) ? 0 : (int)kr;
 }
 
+static int agx_set_fast_die_temp_raw(int celsius) {
+    io_service_t svc = find_service("AGXAccelerator");
+    if (!svc) return -1;
+    int64_t v64 = (int64_t)celsius;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &v64);
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!num || !dict) {
+        if (num) CFRelease(num);
+        if (dict) CFRelease(dict);
+        IOObjectRelease(svc);
+        return -2;
+    }
+    CFDictionarySetValue(dict, CFSTR("SetLifetimeServoFastDieTemperatureTarget"), num);
+    kern_return_t kr = IORegistryEntrySetCFProperties(svc, dict);
+    CFRelease(dict);
+    CFRelease(num);
+    IOObjectRelease(svc);
+    if (kr == KERN_SUCCESS || kr == kIOReturnUnsupported) return 0;
+    return (int)kr;
+}
+
 int m1_gpu_purge_quiet(char *msg_buf, size_t msg_sz) {
     io_service_t svc = find_service("AGXAccelerator");
     if (!svc) svc = find_service("IOGPU");
@@ -2339,6 +2793,7 @@ static void load_extra_daemons_once(void) {
 }
 
 static int is_noisy_daemon(const char *comm) {
+    if (!comm || !comm[0]) return 0;
     static const char *const exact[] = {
         "mds", "mds_stores", "mdworker", "mdworker_shared", "corespotlightd", "spotlightknowledged", "mdsync",
         "photoanalysisd", "mediaanalysisd", "photolibraryd", "siriknowledged", "knowledge-agent",
@@ -2495,11 +2950,28 @@ static int sysctl_i32_set_q(const char *name, int val, int quiet) {
     return 0;
 }
 
+static int sysctl_i64_set_q(const char *name, int64_t val, int quiet) {
+    int64_t old = 0;
+    size_t sz = sizeof(old);
+    if (sysctlbyname(name, &old, &sz, &val, sizeof(val)) != 0) {
+        if (!quiet) perror(name);
+        return 1;
+    }
+    if (!quiet) {
+        printf("  %s✓%s %-34s %s%lld → %lld%s\n", C_GREEN, C_RESET, name, C_CYAN,
+               (long long)old, (long long)val, C_RESET);
+    }
+    return 0;
+}
+
 static int cmd_profile_list(void) {
     M1TelemetrySnapshot topo;
     memset(&topo, 0, sizeof(topo));
     discover_topology(&topo);
     uint32_t vram_mb = compute_safe_vram_limit_mb(topo.total_ram_mb);
+    uint32_t ultra_vram_mb = (uint32_t)((topo.total_ram_mb * 85ULL) / 100ULL);
+    char ultra_lbl[256];
+    m1_format_rainbow_phase("ultra", ultra_lbl, sizeof(ultra_lbl), 1, 0);
 
     print_section("Built-in Performance Profiles");
     printf("  %sdefault%s   Apple stock dynamic DVFS (auto clocks, PMP/AGX/XNU/APFS/fan defaults)\n", C_BOLD, C_RESET);
@@ -2507,7 +2979,9 @@ static int cmd_profile_list(void) {
     printf("  %smedium%s    Cool idle + snappy burst (auto DVFS, coalesce=0, ulock=40us, smart GART LWM, isolate)\n", C_CYAN, C_RESET);
     printf("  %shigh%s      Max perf, sleep-safe (PCPU=%u/ECPU=%u MHz, PMP VMAX + AGX P-state, GameMode, VRAM=%uMB, XNU/APFS boost)\n",
            C_MAGENTA, C_RESET, topo.pcpu_max_mhz, topo.ecpu_max_mhz, vram_mb);
-    printf("\n  %sUsage:%s sudo m1ctl profile <default|battery|medium|high>\n", C_DIM, C_RESET);
+    printf("  %s     AC-only extreme (SOC+DCS+DISP VMAX, 105C die target, unclamp TGs, bypass charge, max fan, VRAM=%uMB)\n",
+           ultra_lbl, ultra_vram_mb);
+    printf("\n  %sUsage:%s sudo m1ctl profile <default|battery|medium|high|ultra>\n", C_DIM, C_RESET);
     return 0;
 }
 
@@ -2541,6 +3015,7 @@ static int apply_profile_impl(const char *name, int quiet) {
     int rc = 0;
     if (strcmp(name, "default") == 0) {
         if (!quiet) printf("\n%s•%s Applying profile: %sdefault%s\n", C_CYAN, C_RESET, C_BOLD, C_RESET);
+        unlink(M1CTL_ULTRA_STATEFILE);
         pmp_keepalive_stop();
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, 0, NULL) != 0)
@@ -2553,10 +3028,12 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= quiet ? (clpc_power_target_raw("lpm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("lpm", "reset");
         (void)agx_set_gpu_utilization_raw(100, 0x10000U);
         (void)agx_set_clpc_deadline_effort(0x10000U);
+        (void)pmp_fast_die_raw(0);
         rc |= pmp_dvfs_reset_internal(1, quiet);
         rc |= isolate_run(0, quiet, NULL, NULL, NULL);
         rc |= sysctl_i32_set_q("kern.timer.coalescing_enabled", 1, quiet);
         rc |= sysctl_i32_set_q("kern.sched_rt_avoid_cpu0", 0, quiet);
+        (void)sysctl_i32_set_q("kern.suspend_cluster_powerdown", 0, quiet);
         rc |= sysctl_i32_set_q("kern.ulock_adaptive_spin_usecs", 20, quiet);
         rc |= sysctl_i32_set_q("kern.wq_stalled_window_usecs", 200, quiet);
         rc |= sysctl_i32_set_q("kern.wq_reduce_pool_window_usecs", 5000000, quiet);
@@ -2567,6 +3044,7 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= sysctl_i32_set_q("iogpu.wired_lwm_mb", 0, quiet);
         rc |= sysctl_i32_set_q("iogpu.wired_limit_mb", 0, quiet);
         (void)sysctl_i32_set_q("vfs.generic.apfs.oc_dirty_threshold", 0, quiet);
+        (void)sysctl_i64_set_q("vfs.generic.apfs.unwritten_freeze_threshold", 4294967296LL, quiet);
         (void)set_fans_impl("auto", 1, NULL, 0);
     } else if (strcmp(name, "battery") == 0) {
         double lpm_w = max_pkg_w * 0.12;
@@ -2577,6 +3055,7 @@ static int apply_profile_impl(const char *name, int quiet) {
         if (therm_w > 35.0) therm_w = 35.0;
 
         if (!quiet) printf("\n%s•%s Applying profile: %sbattery%s\n", C_CYAN, C_RESET, C_GREEN, C_RESET);
+        unlink(M1CTL_ULTRA_STATEFILE);
         pmp_keepalive_stop();
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, 0, NULL) != 0)
@@ -2590,10 +3069,12 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= quiet ? (clpc_power_target_raw("lpm", lpm_w, 0, NULL) != 0) : cmd_clpc_power_target("lpm", lstr);
         rc |= quiet ? (clpc_power_target_raw("therm", therm_w, 0, NULL) != 0) : cmd_clpc_power_target("therm", tstr);
         (void)agx_set_gpu_utilization_raw(50, 0x9999U);
+        (void)pmp_fast_die_raw(0);
         rc |= pmp_dvfs_reset_internal(1, quiet);
         rc |= isolate_run(1, quiet, NULL, NULL, NULL);
         rc |= sysctl_i32_set_q("kern.timer.coalescing_enabled", 1, quiet);
         rc |= sysctl_i32_set_q("kern.sched_rt_avoid_cpu0", 0, quiet);
+        (void)sysctl_i32_set_q("kern.suspend_cluster_powerdown", 0, quiet);
         rc |= sysctl_i32_set_q("kern.ulock_adaptive_spin_usecs", 20, quiet);
         rc |= sysctl_i32_set_q("kern.wq_stalled_window_usecs", 200, quiet);
         rc |= sysctl_i32_set_q("kern.wq_reduce_pool_window_usecs", 5000000, quiet);
@@ -2604,9 +3085,11 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= sysctl_i32_set_q("iogpu.wired_lwm_mb", 0, quiet);
         rc |= sysctl_i32_set_q("iogpu.wired_limit_mb", 0, quiet);
         (void)sysctl_i32_set_q("vfs.generic.apfs.oc_dirty_threshold", 0, quiet);
+        (void)sysctl_i64_set_q("vfs.generic.apfs.unwritten_freeze_threshold", 4294967296LL, quiet);
         (void)set_fans_impl("auto", 1, NULL, 0);
     } else if (strcmp(name, "medium") == 0) {
         if (!quiet) printf("\n%s•%s Applying profile: %smedium%s\n", C_CYAN, C_RESET, C_CYAN, C_RESET);
+        unlink(M1CTL_ULTRA_STATEFILE);
         pmp_keepalive_stop();
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, 0, NULL) != 0)
@@ -2617,10 +3100,12 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= quiet ? (clpc_power_target_raw("therm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("therm", "reset");
         rc |= quiet ? (clpc_power_target_raw("lpm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("lpm", "reset");
         (void)agx_set_gpu_utilization_raw(100, 0x10000U);
+        (void)pmp_fast_die_raw(0);
         rc |= pmp_dvfs_reset_internal(1, quiet);
         rc |= isolate_run(1, quiet, NULL, NULL, NULL);
         rc |= sysctl_i32_set_q("kern.timer.coalescing_enabled", 0, quiet);
         rc |= sysctl_i32_set_q("kern.sched_rt_avoid_cpu0", 2, quiet);
+        (void)sysctl_i32_set_q("kern.suspend_cluster_powerdown", 0, quiet);
         rc |= sysctl_i32_set_q("kern.ulock_adaptive_spin_usecs", 40, quiet);
         rc |= sysctl_i32_set_q("kern.wq_stalled_window_usecs", 100, quiet);
         rc |= sysctl_i32_set_q("kern.wq_reduce_pool_window_usecs", 10000000, quiet);
@@ -2633,8 +3118,11 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= sysctl_i32_set_q("iogpu.wired_lwm_mb", lwm, quiet);
         rc |= sysctl_i32_set_q("iogpu.wired_limit_mb", 0, quiet);
         (void)sysctl_i32_set_q("vfs.generic.apfs.oc_dirty_threshold", 0, quiet);
+        (void)sysctl_i64_set_q("vfs.generic.apfs.unwritten_freeze_threshold", 4294967296LL, quiet);
+        (void)set_fans_impl("auto", 1, NULL, 0);
     } else if (strcmp(name, "high") == 0) {
         if (!quiet) printf("\n%s•%s Applying profile: %shigh%s\n", C_CYAN, C_RESET, C_MAGENTA, C_RESET);
+        unlink(M1CTL_ULTRA_STATEFILE);
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             uint32_t target_mhz = topo.cpu_domains[i].max_mhz ? topo.cpu_domains[i].max_mhz : UINT32_MAX;
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, target_mhz, NULL) != 0)
@@ -2645,19 +3133,21 @@ static int apply_profile_impl(const char *name, int quiet) {
             printf("  %s!%s CLPC GameMode skipped (needs amfi_get_out_of_my_way=1)\n", C_YELLOW, C_RESET);
         }
         rc |= quiet ? (clpc_power_target_raw("therm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("therm", "reset");
+        rc |= quiet ? (clpc_power_target_raw("hip", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("hip", "reset");
         rc |= quiet ? (clpc_power_target_raw("lpm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("lpm", "reset");
         (void)agx_set_gpu_utilization_raw(100, 0x10000U);
         (void)agx_set_clpc_deadline_effort(0x10000U);
         if (pmp_apply_high_vmax() == 0) {
             if (!quiet) printf("  %s✓%s ApplePMP DVFS: fabric pinned to VMAX (watchdog=%llus)\n",
                                C_GREEN, C_RESET, PMP_HIGH_WATCHDOG_S);
-            rc |= pmp_keepalive_start(quiet, is_amfi_disabled());
+            rc |= pmp_keepalive_start(quiet, is_amfi_disabled(), 0, 0);
         } else {
             rc = 1;
         }
         rc |= isolate_run(1, quiet, NULL, NULL, NULL);
         rc |= sysctl_i32_set_q("kern.timer.coalescing_enabled", 0, quiet);
         rc |= sysctl_i32_set_q("kern.sched_rt_avoid_cpu0", 2, quiet);
+        (void)sysctl_i32_set_q("kern.suspend_cluster_powerdown", 0, quiet);
         rc |= sysctl_i32_set_q("kern.ulock_adaptive_spin_usecs", 80, quiet);
         rc |= sysctl_i32_set_q("kern.wq_stalled_window_usecs", 50, quiet);
         rc |= sysctl_i32_set_q("kern.wq_reduce_pool_window_usecs", 30000000, quiet);
@@ -2673,6 +3163,109 @@ static int apply_profile_impl(const char *name, int quiet) {
             rc |= sysctl_i32_set_q("iogpu.wired_limit_mb", (int)vram_mb, quiet);
         }
         (void)sysctl_i32_set_q("vfs.generic.apfs.oc_dirty_threshold", 16384, quiet);
+        (void)sysctl_i64_set_q("vfs.generic.apfs.unwritten_freeze_threshold", 4294967296LL, quiet);
+    } else if (strcmp(name, "ultra") == 0) {
+        if (!m1_is_ac_connected(topo.has_battery)) {
+            if (!quiet) {
+                fprintf(stderr, "%s✗%s ULTRA blocked on battery! Plug in AC (charging or bypass) first\n",
+                        C_RED, C_RESET);
+            }
+            return 2;
+        }
+        if (!quiet) {
+            char rbuf[256];
+            m1_format_rainbow_phase("ULTRA", rbuf, sizeof(rbuf), 1, 0);
+            printf("\n%s•%s Applying profile: %s\n", C_CYAN, C_RESET, rbuf);
+        }
+
+        sync();
+        (void)m1_gpu_purge_quiet(NULL, 0);
+
+        for (int i = 0; i < topo.cpu_domain_count; i++) {
+            uint32_t target_mhz = topo.cpu_domains[i].max_mhz ? topo.cpu_domains[i].max_mhz : UINT32_MAX;
+            rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, target_mhz, NULL) != 0)
+                        : cmd_pmgr_fixed_freq(topo.cpu_domains[i].name, target_mhz);
+        }
+
+        (void)clpc_policy_raw("sustainable", "off", NULL);
+        if (clpc_policy_raw("game", "on", NULL) != 0 && !quiet) {
+            printf("  %s!%s CLPC GameMode skipped (needs amfi_get_out_of_my_way=1)\n", C_YELLOW, C_RESET);
+        }
+        rc |= quiet ? (clpc_power_target_raw("therm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("therm", "reset");
+        rc |= quiet ? (clpc_power_target_raw("hip", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("hip", "reset");
+        rc |= quiet ? (clpc_power_target_raw("lpm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("lpm", "reset");
+        (void)clpc_unclamp_all_thread_groups(quiet);
+
+        (void)agx_set_gpu_utilization_raw(100, 0x10000U);
+        (void)agx_set_clpc_deadline_effort(0x10000U);
+        (void)agx_set_fast_die_temp_raw(105);
+
+        if (pmp_apply_vmax_ex(1) == 0) {
+            if (!quiet) printf("  %s✓%s ApplePMP DVFS: SOC+DCS+DISP pinned to VMAX (watchdog=%llus)\n",
+                               C_GREEN, C_RESET, PMP_HIGH_WATCHDOG_S);
+        } else {
+            rc = 1;
+        }
+        if (pmp_set_temp_target_raw(105.0) == 0 && !quiet) {
+            printf("  %s✓%s ApplePMP LifetimeServoDieTempTarget = %s105.00 °C%s\n",
+                   C_GREEN, C_RESET, C_CYAN, C_RESET);
+        }
+
+        int auto_bypass = 0;
+        if (topo.has_battery) {
+            int already_bypass = 0;
+            char ckey[8] = {0};
+            if (smc_read_charge_status(&already_bypass, ckey, sizeof(ckey), NULL) == 0) {
+                if (!already_bypass) {
+                    if (smc_set_charge_raw(1, quiet, ckey, sizeof(ckey)) == 0) {
+                        auto_bypass = 1;
+                        if (!quiet) {
+                            printf("  %s✓%s AppleSMC %s -> BYPASS charging ON (auto-restores on AC unplug)\n",
+                                   C_GREEN, C_RESET, ckey);
+                        }
+                    }
+                } else {
+                    FILE *sf = fopen(M1CTL_ULTRA_STATEFILE, "r");
+                    if (sf) {
+                        int prev_ab = 0;
+                        if (fscanf(sf, "auto_bypass=%d", &prev_ab) == 1 && prev_ab) {
+                            auto_bypass = 1;
+                        }
+                        fclose(sf);
+                    }
+                }
+            }
+        }
+
+        M1TelemetrySnapshot ftmp;
+        memset(&ftmp, 0, sizeof(ftmp));
+        collect_fans(&ftmp);
+        if (ftmp.fan_count > 0) {
+            (void)set_fans_impl("max", quiet, NULL, 0);
+        }
+
+        rc |= pmp_keepalive_start(quiet, is_amfi_disabled(), 1, auto_bypass);
+        rc |= isolate_run(1, quiet, NULL, NULL, NULL);
+
+        rc |= sysctl_i32_set_q("kern.timer.coalescing_enabled", 0, quiet);
+        rc |= sysctl_i32_set_q("kern.sched_rt_avoid_cpu0", 2, quiet);
+        (void)sysctl_i32_set_q("kern.suspend_cluster_powerdown", 1, quiet);
+        rc |= sysctl_i32_set_q("kern.ulock_adaptive_spin_usecs", 200, quiet);
+        rc |= sysctl_i32_set_q("kern.wq_stalled_window_usecs", 10, quiet);
+        rc |= sysctl_i32_set_q("kern.wq_reduce_pool_window_usecs", 60000000, quiet);
+        rc |= sysctl_i32_set_q("kern.ipc.throttle_best_effort", 0, quiet);
+        rc |= sysctl_i32_set_q("debug.lowpri_throttle_enabled", 0, quiet);
+        rc |= sysctl_i32_set_q("debug.noidle", 1, quiet);
+        rc |= sysctl_i32_set_q("iogpu.disable_wired_collector", 1, quiet);
+        rc |= sysctl_i32_set_q("iogpu.wired_lwm_mb", 0, quiet);
+
+        uint32_t ultra_vram_mb = (uint32_t)((topo.total_ram_mb * 85ULL) / 100ULL);
+        int cur_vram = 0;
+        if (sysctl_i32_get("iogpu.wired_limit_mb", &cur_vram) != 0 || cur_vram < (int)ultra_vram_mb) {
+            rc |= sysctl_i32_set_q("iogpu.wired_limit_mb", (int)ultra_vram_mb, quiet);
+        }
+        (void)sysctl_i32_set_q("vfs.generic.apfs.oc_dirty_threshold", 65536, quiet);
+        (void)sysctl_i64_set_q("vfs.generic.apfs.unwritten_freeze_threshold", 17179869184LL, quiet);
     } else {
         if (!quiet) {
             fprintf(stderr, "%s✗%s unknown profile '%s'\n", C_RED, C_RESET, name);
@@ -3052,6 +3645,7 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
     s->gpu_pstate_active = -1;
 
     discover_topology(s);
+    s->ac_connected = m1_is_ac_connected(s->has_battery);
 
     size_t sz = sizeof(s->chip_brand) - 1;
     if (sysctlbyname("machdep.cpu.brand_string", s->chip_brand, &sz, NULL, 0) != 0) {
@@ -3068,6 +3662,7 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
     s->sched_rt_avoid_cpu0 = -1;
     s->lowpri_throttle = -1;
     s->noidle = -1;
+    s->suspend_cluster_powerdown = -1;
     s->ulock_spin_us = -1;
     s->wq_stalled_us = -1;
     s->wq_reduce_us = -1;
@@ -3080,6 +3675,7 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
     sysctl_i32_get("kern.sched_rt_avoid_cpu0", &s->sched_rt_avoid_cpu0);
     sysctl_i32_get("debug.lowpri_throttle_enabled", &s->lowpri_throttle);
     sysctl_i32_get("debug.noidle", &s->noidle);
+    sysctl_i32_get("kern.suspend_cluster_powerdown", &s->suspend_cluster_powerdown);
     sysctl_i32_get("kern.ulock_adaptive_spin_usecs", &s->ulock_spin_us);
     sysctl_i32_get("kern.wq_stalled_window_usecs", &s->wq_stalled_us);
     sysctl_i32_get("kern.wq_reduce_pool_window_usecs", &s->wq_reduce_us);
@@ -3089,6 +3685,7 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
     sysctl_i32_get("iogpu.wired_limit_mb", &s->gpu_wired_limit_mb);
     sysctl_i32_get("iogpu.wired_lwm_mb", &s->gpu_wired_lwm_mb);
     s->keepalive_pid = pmp_keepalive_get_pid();
+    s->ultra_active = (access(M1CTL_ULTRA_STATEFILE, F_OK) == 0 && s->keepalive_pid > 0) ? 1 : 0;
 
     collect_gpu_stats(s);
 
@@ -3176,17 +3773,8 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
 
     /* AC Charge Bypass (only meaningful on battery Macs) */
     if (s->has_battery) {
-        uint8_t cbuf[32] = {0};
-        uint32_t csz = 0;
-        if (smc_read_raw("CHTE", cbuf, &csz, NULL) == 0 && csz == 4) {
-            uint32_t v = 0; memcpy(&v, cbuf, 4);
+        if (smc_read_charge_status(&s->charge_bypass, s->charge_key, sizeof(s->charge_key), NULL) == 0) {
             s->charge_ok = 1;
-            s->charge_bypass = (v != 0);
-            snprintf(s->charge_key, sizeof(s->charge_key), "CHTE");
-        } else if (smc_read_raw("CH0B", cbuf, &csz, NULL) == 0 && csz == 1) {
-            s->charge_ok = 1;
-            s->charge_bypass = (cbuf[0] != 0);
-            snprintf(s->charge_key, sizeof(s->charge_key), "CH0B");
         }
     }
 
@@ -3243,9 +3831,11 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
         }
     }
 
-    /* Accurate profile inference (checks CPU fixed clocks + sysctls + CLPC) */
+    /* Accurate profile inference (checks ULTRA statefile + CPU fixed clocks + sysctls + CLPC) */
     int cpu_fixed = (s->pcpu_fixed_mhz > 0 || s->ecpu_fixed_mhz > 0);
-    if (s->noidle == 1 && cpu_fixed && s->gpu_disable_collector == 1) {
+    if (s->ultra_active) {
+        snprintf(s->active_profile, sizeof(s->active_profile), "ultra");
+    } else if (s->noidle == 1 && cpu_fixed && s->gpu_disable_collector == 1) {
         snprintf(s->active_profile, sizeof(s->active_profile), "high");
     } else if (s->lowpri_throttle == 1 && !cpu_fixed && s->clpc_lpm_w > 0.1 && s->clpc_lpm_w < 25.0) {
         snprintf(s->active_profile, sizeof(s->active_profile), "battery");
@@ -3268,6 +3858,7 @@ int m1_apply_profile_quiet(const char *name, char *msg_buf, size_t msg_sz) {
     }
     int rc = apply_profile_impl(name, 1);
     if (rc == 0) snprintf(msg_buf, msg_sz, "Applied profile: %s", name);
+    else if (rc == 2) snprintf(msg_buf, msg_sz, "ULTRA blocked on battery! Plug in AC (charging or bypass) first");
     else snprintf(msg_buf, msg_sz, "Profile '%s' applied with warnings (check AMFI/sudo)", name);
     return rc;
 }
@@ -3277,27 +3868,10 @@ int m1_set_charge_quiet(int bypass, char *msg_buf, size_t msg_sz) {
         snprintf(msg_buf, msg_sz, "Requires root — press 's' to relaunch with sudo m1ctl");
         return 1;
     }
-    uint8_t buf[32] = {0}; uint32_t sz = 0;
-    if (smc_read_raw("CHTE", buf, &sz, NULL) == 0 && sz == 4) {
-        uint32_t val = bypass ? 1U : 0U;
-        uint8_t w[4]; memcpy(w, &val, 4);
-        if (smc_write_raw("CHTE", w, 4, 1) == 0) {
-            uint8_t rb[32] = {0}; uint32_t rsz = 0;
-            if (smc_read_raw("CHTE", rb, &rsz, NULL) == 0 && rsz == 4) {
-                uint32_t rv = 0; memcpy(&rv, rb, 4);
-                if ((rv != 0) == (bypass != 0)) {
-                    snprintf(msg_buf, msg_sz, "AC Charge (CHTE) -> %s", bypass ? "BYPASS (Direct AC)" : "NORMAL");
-                    return 0;
-                }
-            }
-        }
-    } else if (smc_read_raw("CH0B", buf, &sz, NULL) == 0 && sz == 1) {
-        uint8_t v = bypass ? 0x02 : 0x00;
-        if (smc_write_raw("CH0B", &v, 1, 1) == 0) {
-            (void)smc_write_raw("CH0C", &v, 1, 1);
-            snprintf(msg_buf, msg_sz, "AC Charge (CH0B) -> %s", bypass ? "BYPASS (Direct AC)" : "NORMAL");
-            return 0;
-        }
+    char key[8] = {0};
+    if (smc_set_charge_raw(bypass, 1, key, sizeof(key)) == 0) {
+        snprintf(msg_buf, msg_sz, "AC Charge (%s) -> %s", key, bypass ? "BYPASS (Direct AC)" : "NORMAL");
+        return 0;
     }
     snprintf(msg_buf, msg_sz, "SMC charge write failed or unsupported on this Mac");
     return 1;
@@ -3705,11 +4279,19 @@ static int cmd_status(void) {
            C_BOLD, C_CYAN, C_RESET, C_DIM, M1CTL_VERSION, C_RESET,
            C_DIM, C_RESET, C_BOLD, s.chip_brand, C_RESET, C_DIM, s.macos_ver,
            (unsigned long long)(s.total_ram_mb / 1024), C_RESET);
-    printf("  %sMode:%s %s%s%s   %sPrivilege:%s %s%s%s   %sProfile:%s %s%s%s\n",
+    char prof_disp[256];
+    if (s.ultra_active) {
+        m1_format_rainbow_phase("ULTRA", prof_disp, sizeof(prof_disp), 1, 0);
+    } else {
+        snprintf(prof_disp, sizeof(prof_disp), "%s%s%s", C_MAGENTA, s.active_profile, C_RESET);
+    }
+    printf("  %sMode:%s %s%s%s   %sPrivilege:%s %s%s%s   %sProfile:%s %s   %sPower:%s %s%s%s\n",
            C_DIM, C_RESET, s.amfi_off ? C_GREEN : C_YELLOW,
            s.amfi_off ? "ENTITLED (AMFI off)" : "ROOT FALLBACK (AMFI on)", C_RESET,
            C_DIM, C_RESET, s.is_root ? C_GREEN : C_YELLOW, s.is_root ? "root" : "user (read-only)", C_RESET,
-           C_DIM, C_RESET, C_MAGENTA, s.active_profile, C_RESET);
+           C_DIM, C_RESET, prof_disp,
+           C_DIM, C_RESET, s.ac_connected ? C_GREEN : C_YELLOW,
+           s.has_battery ? (s.ac_connected ? "AC connected" : "Battery") : "AC (desktop)", C_RESET);
     if (s.update_available) {
         printf("  %s↑ Update available:%s %s%s%s (run %sm1ctl update%s)\n",
                C_YELLOW, C_RESET, C_GREEN, s.latest_version, C_RESET, C_CYAN, C_RESET);
@@ -3728,6 +4310,8 @@ static int cmd_status(void) {
     print_section("XNU / IOGPU / APFS & System");
     printf("  %-34s %s%d%s\n", "kern.timer.coalescing_enabled", s.timer_coalesce == 0 ? C_MAGENTA : C_CYAN, s.timer_coalesce, C_RESET);
     printf("  %-34s %s%d%s\n", "kern.sched_rt_avoid_cpu0", s.sched_rt_avoid_cpu0 > 0 ? C_MAGENTA : C_DIM, s.sched_rt_avoid_cpu0, C_RESET);
+    printf("  %-34s %s%d%s\n", "kern.suspend_cluster_powerdown",
+           s.suspend_cluster_powerdown > 0 ? C_MAGENTA : C_DIM, s.suspend_cluster_powerdown, C_RESET);
     printf("  %-34s %s%d us%s  %s(wq_stall=%d us · wq_pool=%ds)%s\n",
            "kern.ulock_adaptive_spin_usecs", s.ulock_spin_us > 20 ? C_MAGENTA : C_CYAN, s.ulock_spin_us, C_RESET,
            C_DIM, s.wq_stalled_us, s.wq_reduce_us / 1000000, C_RESET);
@@ -3745,15 +4329,16 @@ static int cmd_status(void) {
                s.gpu_pstate_active > 0 ? ", P-state LOCKED" : "", C_DIM, C_RESET);
     }
     printf("  %-34s %s%s%s", "pmp_sleep_safe_keepalive", s.keepalive_pid > 0 ? C_GREEN : C_DIM,
-           s.keepalive_pid > 0 ? "active" : "inactive", C_RESET);
+           s.keepalive_pid > 0 ? (s.ultra_active ? "active (ULTRA)" : "active") : "inactive", C_RESET);
     if (s.keepalive_pid > 0) printf(" %s(pid=%d)%s", C_DIM, (int)s.keepalive_pid, C_RESET);
     printf("\n");
     printf("  %-34s %s%d/%d pinned to E-cores%s\n", "daemon_ecore_isolation",
            s.isolate_bg > 0 ? C_GREEN : C_DIM, s.isolate_bg, s.isolate_total, C_RESET);
     if (s.has_battery && s.charge_ok) {
-        printf("  %-34s %s%s%s %s(%s)%s\n", "ac_charge_control",
+        printf("  %-34s %s%s%s %s(%s · %s)%s\n", "ac_charge_control",
                s.charge_bypass ? C_YELLOW : C_GREEN,
-               s.charge_bypass ? "BYPASS (direct AC)" : "NORMAL", C_RESET, C_DIM, s.charge_key, C_RESET);
+               s.charge_bypass ? "BYPASS (direct AC)" : "NORMAL", C_RESET,
+               C_DIM, s.charge_key, s.ac_connected ? "AC connected" : "on battery", C_RESET);
     } else if (!s.has_battery) {
         printf("  %-34s %sn/a (desktop / AC-only)%s\n", "ac_charge_control", C_DIM, C_RESET);
     }
@@ -3821,6 +4406,196 @@ static int cmd_status(void) {
     return 0;
 }
 
+/* ---- 12. Process & Command Boost (QoS, Nice, WakeMon, IOPOL, Anti-Sleep, --ultra) ---- */
+static volatile sig_atomic_t g_boost_child_pid = 0;
+
+static void boost_sig_forward(int sig) {
+    pid_t c = (pid_t)g_boost_child_pid;
+    if (c > 0) (void)kill(c, sig);
+}
+
+static int cmd_boost(int argc, char **argv) {
+    int idx = 2;
+    int use_ultra = 0;
+    int has_pid = 0;
+    int target_pid = 0;
+
+    while (idx < argc) {
+        if (strcmp(argv[idx], "--help") == 0 || strcmp(argv[idx], "-h") == 0) {
+            printf("usage:\n"
+                   "  sudo m1ctl boost --pid <pid>\n"
+                   "  sudo m1ctl boost [--ultra] [--] <cmd> [args...]\n");
+            return 0;
+        } else if (strcmp(argv[idx], "--") == 0) {
+            idx++;
+            break;
+        } else if (strcmp(argv[idx], "--ultra") == 0) {
+            use_ultra = 1;
+            idx++;
+        } else if (strcmp(argv[idx], "--pid") == 0) {
+            if (idx + 1 >= argc || parse_int_strict(argv[idx + 1], &target_pid) != 0 || target_pid <= 0) {
+                fprintf(stderr, "%s✗%s invalid or missing pid for --pid\n", C_RED, C_RESET);
+                return 1;
+            }
+            has_pid = 1;
+            idx += 2;
+        } else if (argv[idx][0] == '-') {
+            fprintf(stderr, "%s✗%s unknown boost option '%s'\n", C_RED, C_RESET, argv[idx]);
+            return 1;
+        } else {
+            break;
+        }
+    }
+
+    if (has_pid) {
+        if (use_ultra || idx < argc) {
+            fprintf(stderr, "%s✗%s --pid cannot be combined with --ultra or a command\n", C_RED, C_RESET);
+            return 1;
+        }
+        if (geteuid() != 0) {
+            fprintf(stderr, "%s✗%s 'm1ctl boost --pid' requires sudo\n", C_RED, C_RESET);
+            return 1;
+        }
+        if (kill((pid_t)target_pid, 0) != 0 && errno == ESRCH) {
+            fprintf(stderr, "%s✗%s process pid=%d not found\n", C_RED, C_RESET, target_pid);
+            return 1;
+        }
+        struct proc_rlimit_control_wakeupmon wm;
+        memset(&wm, 0, sizeof(wm));
+        wm.wm_flags = WAKEMON_DISABLE;
+        wm.wm_rate = 0;
+        if (proc_rlimit_control((pid_t)target_pid, RLIMIT_WAKEUPS_MONITOR, &wm) != 0) {
+            fprintf(stderr, "%s!%s proc_rlimit_control(WAKEMON_DISABLE) pid=%d: %s\n",
+                    C_YELLOW, C_RESET, target_pid, strerror(errno));
+        }
+        if (setpriority(PRIO_DARWIN_PROCESS, (id_t)target_pid, 0) != 0) {
+            fprintf(stderr, "%s✗%s setpriority(PRIO_DARWIN_PROCESS, %d, 0) failed: %s\n",
+                    C_RED, C_RESET, target_pid, strerror(errno));
+            return 1;
+        }
+        if (setpriority(PRIO_PROCESS, (id_t)target_pid, -20) != 0) {
+            fprintf(stderr, "%s✗%s setpriority(PRIO_PROCESS, %d, -20) failed: %s\n",
+                    C_RED, C_RESET, target_pid, strerror(errno));
+            return 1;
+        }
+        printf("  %s✓%s Boosted pid=%d (WAKEMON_DISABLE, PRIO_DARWIN_BG cleared, nice=-20)\n",
+               C_GREEN, C_RESET, target_pid);
+        return 0;
+    }
+
+    if (idx >= argc) {
+        fprintf(stderr, "usage: sudo m1ctl boost --pid <pid>\n"
+                        "       sudo m1ctl boost [--ultra] [--] <cmd> [args...]\n");
+        return 1;
+    }
+
+    int need_restore = 0;
+    const char *restore_prof = "default";
+    if (use_ultra) {
+        if (geteuid() != 0) {
+            fprintf(stderr, "%s✗%s 'm1ctl boost --ultra' requires sudo\n", C_RED, C_RESET);
+            return 1;
+        }
+        M1TelemetrySnapshot snap;
+        m1_collect_snapshot(&snap, 0);
+        if (strcmp(snap.active_profile, "ultra") != 0) {
+            if (strcmp(snap.active_profile, "high") == 0) restore_prof = "high";
+            else if (strcmp(snap.active_profile, "medium") == 0) restore_prof = "medium";
+            else if (strcmp(snap.active_profile, "battery") == 0) restore_prof = "battery";
+            else restore_prof = "default";
+
+            int urc = apply_profile_impl("ultra", 1);
+            if (urc == 2) {
+                fprintf(stderr, "%s✗%s ULTRA blocked on battery! Plug in AC (charging or bypass) first\n",
+                        C_RED, C_RESET);
+                return 2;
+            }
+            if (urc != 0) {
+                fprintf(stderr, "%s!%s ULTRA applied with warnings (check AMFI/sudo)\n", C_YELLOW, C_RESET);
+            }
+            need_restore = 1;
+        }
+    }
+
+    IOPMAssertionID assert_sys = kIOPMNullAssertionID;
+    IOPMAssertionID assert_disp = kIOPMNullAssertionID;
+    int have_sys = (IOPMAssertionCreateWithName(
+        kIOPMAssertionTypePreventUserIdleSystemSleep,
+        kIOPMAssertionLevelOn,
+        CFSTR("m1ctl boost"),
+        &assert_sys) == kIOReturnSuccess);
+    int have_disp = (IOPMAssertionCreateWithName(
+        kIOPMAssertionTypePreventUserIdleDisplaySleep,
+        kIOPMAssertionLevelOn,
+        CFSTR("m1ctl boost"),
+        &assert_disp) == kIOReturnSuccess);
+
+    struct sigaction sa_ign, sa_fwd, old_int, old_term;
+    memset(&sa_ign, 0, sizeof(sa_ign));
+    sa_ign.sa_handler = SIG_IGN;
+    sigemptyset(&sa_ign.sa_mask);
+    memset(&sa_fwd, 0, sizeof(sa_fwd));
+    sa_fwd.sa_handler = boost_sig_forward;
+    sigemptyset(&sa_fwd.sa_mask);
+
+    sigset_t blk_mask, old_mask;
+    sigemptyset(&blk_mask);
+    sigaddset(&blk_mask, SIGTERM);
+    sigprocmask(SIG_BLOCK, &blk_mask, &old_mask);
+    sigaction(SIGINT, &sa_ign, &old_int);
+    sigaction(SIGTERM, &sa_fwd, &old_term);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved_err = errno;
+        sigaction(SIGINT, &old_int, NULL);
+        sigaction(SIGTERM, &old_term, NULL);
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        if (have_sys) IOPMAssertionRelease(assert_sys);
+        if (have_disp) IOPMAssertionRelease(assert_disp);
+        if (need_restore) (void)apply_profile_impl(restore_prof, 1);
+        fprintf(stderr, "%s✗%s boost fork failed: %s\n", C_RED, C_RESET, strerror(saved_err));
+        return 1;
+    }
+
+    if (pid == 0) {
+        sigaction(SIGINT, &old_int, NULL);
+        sigaction(SIGTERM, &old_term, NULL);
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+        struct proc_rlimit_control_wakeupmon wm;
+        memset(&wm, 0, sizeof(wm));
+        wm.wm_flags = WAKEMON_DISABLE;
+        wm.wm_rate = 0;
+        (void)proc_rlimit_control(getpid(), RLIMIT_WAKEUPS_MONITOR, &wm);
+        (void)setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+        (void)setpriority(PRIO_PROCESS, 0, -20);
+        (void)setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_IMPORTANT);
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+        execvp(argv[idx], &argv[idx]);
+        fprintf(stderr, "%s✗%s boost execvp('%s') failed: %s\n", C_RED, C_RESET, argv[idx], strerror(errno));
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+
+    g_boost_child_pid = pid;
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    g_boost_child_pid = 0;
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGTERM, &old_term, NULL);
+
+    if (have_sys) IOPMAssertionRelease(assert_sys);
+    if (have_disp) IOPMAssertionRelease(assert_disp);
+    if (need_restore) (void)apply_profile_impl(restore_prof, 1);
+
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
 static void usage(void) {
     printf("\n%s%s⚡ apple-m1ctl%s %sv%s%s — Apple Silicon Power & Performance Controller\n\n",
            C_BOLD, C_CYAN, C_RESET, C_DIM, M1CTL_VERSION, C_RESET);
@@ -3829,8 +4604,11 @@ static void usage(void) {
     printf("  %ssudo m1ctl tui%s                  Launch TUI with full write privileges\n\n", C_CYAN, C_RESET);
 
     printf("%sProfiles & Controls (requires sudo for writes):%s\n", C_BOLD, C_RESET);
-    printf("  sudo m1ctl profile <default|battery|medium|high>\n");
+    printf("  sudo m1ctl profile <default|battery|medium|high|ultra>\n");
     printf("  m1ctl profile                   List profile details\n");
+    printf("  sudo m1ctl boost --pid <pid>    Remove wakeups monitor & BG throttling, set nice=-20\n");
+    printf("  sudo m1ctl boost [--ultra] [--] <cmd> [args...]\n");
+    printf("                                  Launch command at USER_INTERACTIVE QoS, nice=-20, anti-sleep\n");
     printf("  m1ctl isolate status            Check background daemons on E-cores\n");
     printf("  sudo m1ctl isolate <on|off>     Pin noisy Apple daemons to E-cores\n");
     printf("  sudo m1ctl charge <status|bypass|normal>\n");
@@ -3862,11 +4640,18 @@ int main(int argc, char **argv) {
     int n_argc = 0;
     char **n_argv = calloc((size_t)argc + 1, sizeof(char *));
     if (!n_argv) return 1;
+    int stop_global_flags = 0;
     for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--no-color") == 0) {
+        if (!stop_global_flags && strcmp(argv[i], "--no-color") == 0) {
             g_use_color = 0;
         } else {
             n_argv[n_argc++] = argv[i];
+            if (n_argc > 2 && strcmp(n_argv[1], "boost") == 0) {
+                if (strcmp(argv[i], "--") == 0 ||
+                    (argv[i][0] != '-' && strcmp(n_argv[n_argc - 2], "--pid") != 0)) {
+                    stop_global_flags = 1;
+                }
+            }
         }
     }
     argc = n_argc;
@@ -3897,7 +4682,9 @@ int main(int argc, char **argv) {
         rc = cmd_update(check_only);
     } else if (strcmp(argv[1], "_pmp-keepalive") == 0) {
         int hold_gpu = (argc >= 3 && strcmp(argv[2], "gpu") == 0);
-        rc = cmd_pmp_keepalive_daemon(hold_gpu);
+        int is_ultra = (argc >= 4 && strcmp(argv[3], "ultra") == 0);
+        int auto_bypass = (argc >= 5 && strcmp(argv[4], "1") == 0);
+        rc = cmd_pmp_keepalive_daemon(hold_gpu, is_ultra, auto_bypass);
     } else if (strcmp(argv[1], "_deepsleep-watch") == 0) {
         int oh = (argc >= 4) ? atoi(argv[3]) : 3;
         int os = (argc >= 5) ? atoi(argv[4]) : 1;
@@ -3909,6 +4696,8 @@ int main(int argc, char **argv) {
         rc = cmd_deepsleep(restore);
     } else if (strcmp(argv[1], "profile") == 0) {
         rc = argc >= 3 ? cmd_profile(argv[2]) : cmd_profile_list();
+    } else if (strcmp(argv[1], "boost") == 0) {
+        rc = cmd_boost(argc, argv);
     } else if (strcmp(argv[1], "isolate") == 0) {
         if (argc < 3 || strcmp(argv[2], "status") == 0) rc = cmd_isolate(-1);
         else if (strcmp(argv[2], "on") == 0) rc = cmd_isolate(1);

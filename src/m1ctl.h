@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define M1CTL_VERSION    "1.6.0"
+#define M1CTL_VERSION    "1.7.0"
 #define M1CTL_REPO       "Laurent-xscope/apple-m1ctl"
 #define M1CTL_TAP_CASK   "laurent-xscope/tap/m1ctl"
 
@@ -72,6 +72,7 @@ typedef struct {
     char macos_ver[64];
     uint64_t total_ram_mb;
     int has_battery;
+    int ac_connected;
     int is_root;
     int amfi_off;
 
@@ -89,6 +90,7 @@ typedef struct {
     int sched_rt_avoid_cpu0;
     int lowpri_throttle;
     int noidle;
+    int suspend_cluster_powerdown;
     int ulock_spin_us;
     int wq_stalled_us;
     int wq_reduce_us;
@@ -163,6 +165,7 @@ typedef struct {
 
     /* Inferred active profile name */
     char active_profile[32];
+    int ultra_active;
 
     /* Update info (non-blocking cached) */
     char latest_version[32];
@@ -183,6 +186,7 @@ int  m1_deepsleep_quiet(int restore_on_wake, char *msg_buf, size_t msg_sz);
 int  m1_gpu_purge_quiet(char *msg_buf, size_t msg_sz);
 int  m1_set_gpu_pstate_quiet(const char *mode, char *msg_buf, size_t msg_sz);
 int  m1_set_fan_quiet(const char *mode_or_rpm, char *msg_buf, size_t msg_sz);
+void m1_format_rainbow_phase(const char *text, char *out, size_t out_sz, int bold, int phase);
 
 /* ---- Update Checker & Self-Updater ---- */
 int  m1_semver_gt(const char *remote, const char *local);

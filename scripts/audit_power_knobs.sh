@@ -10,11 +10,13 @@ echo "--- 1. XNU / IOGPU / APFS Sysctls ---"
 for key in \
     kern.timer.coalescing_enabled \
     kern.sched_rt_avoid_cpu0 \
+    kern.suspend_cluster_powerdown \
     kern.ulock_adaptive_spin_usecs \
     kern.wq_stalled_window_usecs \
     kern.wq_reduce_pool_window_usecs \
     kern.ipc.throttle_best_effort \
     vfs.generic.apfs.oc_dirty_threshold \
+    vfs.generic.apfs.unwritten_freeze_threshold \
     debug.lowpri_throttle_enabled \
     debug.noidle \
     debug.iogpu.disable_collector \
@@ -22,7 +24,7 @@ for key in \
     debug.iogpu.wired_lwm \
     debug.mcc_clampwaycount; do
     val=$(sysctl -n "$key" 2>/dev/null || echo "N/A")
-    printf "  %-36s = %s\n" "$key" "$val"
+    printf "  %-44s = %s\n" "$key" "$val"
 done
 echo ""
 

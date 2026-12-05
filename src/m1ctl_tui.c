@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
@@ -67,7 +68,7 @@ static void fb_append(FrameBuf *fb, const char *s, size_t n) {
 }
 
 static void fb_printf(FrameBuf *fb, const char *fmt, ...) {
-    char tmp[1024];
+    char tmp[4096];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
@@ -246,7 +247,8 @@ typedef enum {
 } TuiTab;
 
 enum {
-    ACT_PROF_HIGH = 0,
+    ACT_PROF_ULTRA = 0,
+    ACT_PROF_HIGH,
     ACT_PROF_MED,
     ACT_PROF_DEF,
     ACT_PROF_BAT,
@@ -271,6 +273,7 @@ typedef struct {
     int selected;
     int paused;
     int show_help;
+    int rainbow_phase;
     int pcpu_mhz;     /* 0 = Auto */
     int ecpu_mhz;     /* 0 = Auto */
     int last_hw_pcpu;
@@ -351,11 +354,17 @@ static void render_header(FrameBuf *fb, const M1TelemetrySnapshot *s, const TuiS
               C_GRAY, s->is_root ? C_GREEN : C_YELLOW,
               s->is_root ? "ROOT" : "READ-ONLY", C_GRAY, C_RESET);
 
-    const char *prof_col = C_CYAN;
-    if (strcmp(s->active_profile, "HIGH") == 0) prof_col = C_RED;
-    else if (strcmp(s->active_profile, "MEDIUM") == 0) prof_col = C_YELLOW;
-    else if (strcmp(s->active_profile, "BATTERY") == 0) prof_col = C_GREEN;
-    fb_printf(fb, "  Profile:%s%s%s", prof_col, s->active_profile, C_RESET);
+    if (strcasecmp(s->active_profile, "ULTRA") == 0) {
+        char rbuf[256];
+        m1_format_rainbow_phase("ULTRA", rbuf, sizeof(rbuf), 1, st->rainbow_phase);
+        fb_printf(fb, "  Profile:%s", rbuf);
+    } else {
+        const char *prof_col = C_CYAN;
+        if (strcasecmp(s->active_profile, "HIGH") == 0) prof_col = C_RED;
+        else if (strcasecmp(s->active_profile, "MEDIUM") == 0) prof_col = C_YELLOW;
+        else if (strcasecmp(s->active_profile, "BATTERY") == 0) prof_col = C_GREEN;
+        fb_printf(fb, "  Profile:%s%s%s", prof_col, s->active_profile, C_RESET);
+    }
     if (s->update_available && s->latest_version[0]) {
         fb_printf(fb, "  %s%s[v%s avail: u]%s", C_BOLD, C_YELLOW, s->latest_version, C_RESET);
     }
@@ -436,10 +445,11 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
               tcol, s->max_die_temp_c, C_RESET, tcol, therm_bar, C_RESET,
               s->thermal_pressure == 0 ? C_GREEN : C_RED, s->thermal_pressure, C_RESET);
     if (s->has_battery) {
-        fb_printf(fb, "AC Charge: %s%s%s",
-                  s->charge_bypass ? C_YELLOW : C_GREEN,
-                  s->charge_ok ? (s->charge_bypass ? "BYPASSED (AC)" : "NORMAL") : "N/A",
-                  C_RESET);
+        const char *ac_str = !s->ac_connected ? "ON BATTERY"
+                           : (s->charge_bypass ? "BYPASSED (AC)" : "NORMAL (AC)");
+        const char *ac_col = !s->ac_connected ? C_YELLOW
+                           : (s->charge_bypass ? C_YELLOW : C_GREEN);
+        fb_printf(fb, "AC Charge: %s%s%s", ac_col, ac_str, C_RESET);
     } else {
         fb_printf(fb, "Power    : %sDESKTOP AC%s", C_CYAN, C_RESET);
     }
@@ -473,17 +483,23 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
     } items[ACT_COUNT];
 
     int n = 0;
-    items[n].id = ACT_PROF_HIGH;    items[n].section = "PROFILES";  items[n].label = "Profile: High (Max Clocks + Keepalive + AGX)";
-    snprintf(items[n].val, 64, "%s", strcmp(s->active_profile, "HIGH") == 0 ? "[ACTIVE]" : "Apply"); n++;
+    items[n].id = ACT_PROF_ULTRA;   items[n].section = "PROFILES";  items[n].label = "Profile: Ultra (Max Burst + 105C + AC Lock)";
+    snprintf(items[n].val, 64, "%s",
+             strcasecmp(s->active_profile, "ultra") == 0 ? "[ACTIVE]"
+             : (s->ac_connected ? "Apply" : "[AC REQUIRED]"));
+    n++;
+
+    items[n].id = ACT_PROF_HIGH;    items[n].section = NULL;        items[n].label = "Profile: High (Max Clocks + Keepalive + AGX)";
+    snprintf(items[n].val, 64, "%s", strcasecmp(s->active_profile, "high") == 0 ? "[ACTIVE]" : "Apply"); n++;
 
     items[n].id = ACT_PROF_MED;     items[n].section = NULL;        items[n].label = "Profile: Medium (Balanced Perf + Low-Jitter)";
-    snprintf(items[n].val, 64, "%s", strcmp(s->active_profile, "MEDIUM") == 0 ? "[ACTIVE]" : "Apply"); n++;
+    snprintf(items[n].val, 64, "%s", strcasecmp(s->active_profile, "medium") == 0 ? "[ACTIVE]" : "Apply"); n++;
 
     items[n].id = ACT_PROF_DEF;     items[n].section = NULL;        items[n].label = "Profile: Default (Restore macOS Defaults)";
-    snprintf(items[n].val, 64, "%s", strcmp(s->active_profile, "DEFAULT") == 0 ? "[ACTIVE]" : "Apply"); n++;
+    snprintf(items[n].val, 64, "%s", strcasecmp(s->active_profile, "default") == 0 ? "[ACTIVE]" : "Apply"); n++;
 
     items[n].id = ACT_PROF_BAT;     items[n].section = NULL;        items[n].label = "Profile: Battery (Eco + Power Saver)";
-    snprintf(items[n].val, 64, "%s", strcmp(s->active_profile, "BATTERY") == 0 ? "[ACTIVE]" : "Apply"); n++;
+    snprintf(items[n].val, 64, "%s", strcasecmp(s->active_profile, "battery") == 0 ? "[ACTIVE]" : "Apply"); n++;
 
     if (s->has_battery) {
         items[n].id = ACT_CHARGE;   items[n].section = "POWER & DAEMONS"; items[n].label = "AC Charge Bypass (Run Direct on Adapter)";
@@ -545,7 +561,34 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
             cur_row++;
         }
         int sel = (i == st->selected);
-        if (sel) {
+        if (items[i].id == ACT_PROF_ULTRA) {
+            char rlabel[2048];
+            m1_format_rainbow_phase(items[i].label, rlabel, sizeof(rlabel), 1, st->rainbow_phase);
+            int pad = 48 - (int)strlen(items[i].label);
+            if (pad < 0) pad = 0;
+            int ultra_active = (strcasecmp(s->active_profile, "ultra") == 0);
+
+            if (sel) fb_printf(fb, " %s%s%s> ", C_BG_SEL, C_BOLD, C_WHITE);
+            else     fb_printf(fb, "   ");
+
+            fb_append(fb, rlabel, strlen(rlabel));
+            fb_printf(fb, "%s%*s ", sel ? C_BG_SEL : "", pad, "");
+
+            if (ultra_active) {
+                char rval[512];
+                m1_format_rainbow_phase(items[i].val, rval, sizeof(rval), 1, st->rainbow_phase);
+                int vpad = 20 - (int)strlen(items[i].val);
+                if (vpad < 0) vpad = 0;
+                fb_printf(fb, "%*s", vpad, "");
+                fb_append(fb, rval, strlen(rval));
+                fb_printf(fb, "%s%s%s\033[K\r\n", sel ? C_BG_SEL : "", sel ? " " : "", sel ? C_RESET : "");
+            } else {
+                const char *vcol = sel ? (s->ac_connected ? C_WHITE : C_YELLOW)
+                                       : (s->ac_connected ? C_CYAN  : C_YELLOW);
+                fb_printf(fb, "%s%s%20s%s%s\033[K\r\n",
+                          sel ? C_BOLD : "", vcol, items[i].val, sel ? " " : "", C_RESET);
+            }
+        } else if (sel) {
             fb_printf(fb, " %s%s%s> %-48s %20s %s\033[K\r\n",
                       C_BG_SEL, C_BOLD, C_WHITE, items[i].label, items[i].val, C_RESET);
         } else {
@@ -658,8 +701,9 @@ static void render_domains(FrameBuf *fb, const M1TelemetrySnapshot *s, int rows)
         cur_row += 3;
     }
     if (cur_row < max_row) {
-        fb_printf(fb, "  ipc_throttle_be=%d  apfs_oc_dirty=%d  gpu_wired_limit=%dMB  gpu_lwm=%dMB  disable_col=%d\033[K\r\n",
-                  s->ipc_throttle_be, s->apfs_oc_dirty, s->gpu_wired_limit_mb, s->gpu_wired_lwm_mb, s->gpu_disable_collector);
+        fb_printf(fb, "  ipc_throttle_be=%d  apfs_oc_dirty=%d  cluster_pd=%d  gpu_wired_limit=%dMB  gpu_lwm=%dMB  disable_col=%d\033[K\r\n",
+                  s->ipc_throttle_be, s->apfs_oc_dirty, s->suspend_cluster_powerdown,
+                  s->gpu_wired_limit_mb, s->gpu_wired_lwm_mb, s->gpu_disable_collector);
         cur_row++;
     }
     while (cur_row < max_row) {
@@ -687,6 +731,7 @@ static void render_help(FrameBuf *fb, int rows) {
 static int map_vis_to_action(const M1TelemetrySnapshot *s, int vis_idx, int *out_count) {
     int ids[ACT_COUNT];
     int n = 0;
+    ids[n++] = ACT_PROF_ULTRA;
     ids[n++] = ACT_PROF_HIGH;
     ids[n++] = ACT_PROF_MED;
     ids[n++] = ACT_PROF_DEF;
@@ -725,6 +770,9 @@ static void handle_action(TuiState *st, const M1TelemetrySnapshot *s, int key) {
     int ecpu_hi = (s->ecpu_max_mhz > 0) ? (int)s->ecpu_max_mhz : 2064;
 
     switch (act_id) {
+        case ACT_PROF_ULTRA:
+            if (enter) { rc = m1_apply_profile_quiet("ultra", msg, sizeof(msg)); set_toast(st, rc != 0, "%s", msg); }
+            break;
         case ACT_PROF_HIGH:
             if (enter) { rc = m1_apply_profile_quiet("high", msg, sizeof(msg)); set_toast(st, rc != 0, "%s", msg); }
             break;
@@ -950,6 +998,7 @@ int cmd_tui(void) {
                 (void)unused;
                 fb.len = 0;
             }
+            st.rainbow_phase = (st.rainbow_phase + 1) & 7;
             dirty = 0;
         }
 

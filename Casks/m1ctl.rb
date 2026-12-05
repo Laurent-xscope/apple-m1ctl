@@ -1,10 +1,10 @@
 cask "m1ctl" do
-  version "1.6.0"
-  sha256 :no_check # Update with `shasum -a 256 dist/m1ctl-1.6.0-arm64-apple-darwin.tar.gz` on release
+  version "1.7.0"
+  sha256 :no_check # Update with `shasum -a 256 dist/m1ctl-1.7.0-arm64-apple-darwin.tar.gz` on release
 
   url "https://github.com/Laurent-xscope/apple-m1ctl/releases/download/v#{version}/m1ctl-#{version}-arm64-apple-darwin.tar.gz"
   name "m1ctl"
-  desc "Userspace power, thermal, clock, GPU, fan & scheduler control for Apple Silicon Macs (M1-M4)"
+  desc "Userspace power, thermal, clock, GPU, fan, scheduler, ultra sprint & process boost control for Apple Silicon Macs (M1-M4)"
   homepage "https://github.com/Laurent-xscope/apple-m1ctl"
 
   depends_on macos: ">= :ventura"
@@ -37,7 +37,9 @@ cask "m1ctl" do
     m1ctl has been installed with dual-mode launch:
       • Read telemetry (unprivileged):  m1ctl status
       • Live tuning / interactive TUI:  sudo m1ctl tui
-      • Maximum performance profile:    sudo m1ctl profile high
+      • Maximum sustained profile:      sudo m1ctl profile high
+      • AC-locked ultra sprint profile: sudo m1ctl profile ultra
+      • Boost process / command:        sudo m1ctl boost [--ultra] [--pid <pid> | <cmd>]
       • Restore macOS defaults:         sudo m1ctl profile default
   EOS
 end
