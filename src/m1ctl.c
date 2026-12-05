@@ -2940,6 +2940,12 @@ static int sysctl_i32_get(const char *name, int *out) {
 static int sysctl_i32_set_q(const char *name, int val, int quiet) {
     int old = 0;
     size_t sz = sizeof(old);
+    if (sysctl_i32_get(name, &old) == 0 && old == val) {
+        if (!quiet) {
+            printf("  %s✓%s %-34s %s%d → %d%s\n", C_GREEN, C_RESET, name, C_CYAN, old, val, C_RESET);
+        }
+        return 0;
+    }
     if (sysctlbyname(name, &old, &sz, &val, sizeof(val)) != 0) {
         if (!quiet) perror(name);
         return 1;
@@ -2985,6 +2991,19 @@ static int cmd_profile_list(void) {
     return 0;
 }
 
+static void cleanup_ultra_state_if_needed(int quiet) {
+    int auto_bypass = 0;
+    FILE *f = fopen(M1CTL_ULTRA_STATEFILE, "r");
+    if (f) {
+        (void)fscanf(f, "auto_bypass=%d", &auto_bypass);
+        fclose(f);
+        unlink(M1CTL_ULTRA_STATEFILE);
+        if (auto_bypass == 1) {
+            (void)smc_set_charge_raw(0, quiet, NULL, 0);
+        }
+    }
+}
+
 static int apply_profile_impl(const char *name, int quiet) {
     if (geteuid() != 0) {
         if (!quiet) fprintf(stderr, "%s✗%s 'm1ctl profile %s' requires sudo (run: sudo m1ctl profile %s)\n",
@@ -3015,7 +3034,7 @@ static int apply_profile_impl(const char *name, int quiet) {
     int rc = 0;
     if (strcmp(name, "default") == 0) {
         if (!quiet) printf("\n%s•%s Applying profile: %sdefault%s\n", C_CYAN, C_RESET, C_BOLD, C_RESET);
-        unlink(M1CTL_ULTRA_STATEFILE);
+        cleanup_ultra_state_if_needed(quiet);
         pmp_keepalive_stop();
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, 0, NULL) != 0)
@@ -3055,7 +3074,7 @@ static int apply_profile_impl(const char *name, int quiet) {
         if (therm_w > 35.0) therm_w = 35.0;
 
         if (!quiet) printf("\n%s•%s Applying profile: %sbattery%s\n", C_CYAN, C_RESET, C_GREEN, C_RESET);
-        unlink(M1CTL_ULTRA_STATEFILE);
+        cleanup_ultra_state_if_needed(quiet);
         pmp_keepalive_stop();
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, 0, NULL) != 0)
@@ -3089,7 +3108,7 @@ static int apply_profile_impl(const char *name, int quiet) {
         (void)set_fans_impl("auto", 1, NULL, 0);
     } else if (strcmp(name, "medium") == 0) {
         if (!quiet) printf("\n%s•%s Applying profile: %smedium%s\n", C_CYAN, C_RESET, C_CYAN, C_RESET);
-        unlink(M1CTL_ULTRA_STATEFILE);
+        cleanup_ultra_state_if_needed(quiet);
         pmp_keepalive_stop();
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, 0, NULL) != 0)
@@ -3122,7 +3141,7 @@ static int apply_profile_impl(const char *name, int quiet) {
         (void)set_fans_impl("auto", 1, NULL, 0);
     } else if (strcmp(name, "high") == 0) {
         if (!quiet) printf("\n%s•%s Applying profile: %shigh%s\n", C_CYAN, C_RESET, C_MAGENTA, C_RESET);
-        unlink(M1CTL_ULTRA_STATEFILE);
+        cleanup_ultra_state_if_needed(quiet);
         for (int i = 0; i < topo.cpu_domain_count; i++) {
             uint32_t target_mhz = topo.cpu_domains[i].max_mhz ? topo.cpu_domains[i].max_mhz : UINT32_MAX;
             rc |= quiet ? (pmgr_fixed_freq_raw(topo.cpu_domains[i].name, target_mhz, NULL) != 0)
@@ -3137,6 +3156,9 @@ static int apply_profile_impl(const char *name, int quiet) {
         rc |= quiet ? (clpc_power_target_raw("lpm", 255.0, 1, NULL) != 0) : cmd_clpc_power_target("lpm", "reset");
         (void)agx_set_gpu_utilization_raw(100, 0x10000U);
         (void)agx_set_clpc_deadline_effort(0x10000U);
+        (void)pmp_fast_die_raw(0);
+        (void)agx_set_fast_die_temp_raw(95);
+        (void)set_fans_impl("auto", 1, NULL, 0);
         if (pmp_apply_high_vmax() == 0) {
             if (!quiet) printf("  %s✓%s ApplePMP DVFS: fabric pinned to VMAX (watchdog=%llus)\n",
                                C_GREEN, C_RESET, PMP_HIGH_WATCHDOG_S);
