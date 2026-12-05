@@ -79,3 +79,6 @@ All IOKit selectors, entitlements, struct layouts, and sysctl gates used (or int
 | `08b` | `AppleH11ANEInterface` (`H11ANEIn`) | `_ANE_SetPowerManagement`, `_ANE_SetThrottlingPercentage`, `_ANE_PowerOn/Off` stubbed (`0xe00002c1`/`0xe00002c7`) on `RELEASE` |
 | `08c` | `com.apple.kernel` (XNU Sched / VM / IOSA / APFS) | Verified safe `ulock_adaptive_spin_usecs`, `wq_*_window_usecs`, `ipc.throttle_best_effort`, `apfs.oc_dirty_threshold`; excluded unsafe `debug.*` |
 | `08d` | `IOMobileFramebuffer` (`CLCD2`) | `enable_disable_video_power_savings` stubbed (`0xe00002c7`) on `RELEASE`; `s_set_parameter` requires `IOMobileFramebuffer` privs |
+| `09a` | `com.apple.kernel` (`vm_compressor`, `memorystatus`), `dasd`, `runningboardd` | Live VM background/donate/purge sysctls, `dasd` `pausedParameters` churn suppression, `vfs_purge`, and dead `vm.compressor_*` / `vm.lz4_*` traps |
+| `09b` | `AppleBCMWLANCore`, `IO80211Family`, `IOSkywalkFamily`, `airportd`, `wifip2pd` | `awdl0` `16 TU` channel-hop root cause + `PF_ROUTE` `IFF_UP` guard, `rx_agg_tcp_host=0`, `delayed_ack=0`, `l4s=1`, Broadcom PM/roam gates |
+| `09c` | `SkyLight`, `WindowServer`, `AppleMobileDispH13G-DCP` | Accessibility `reduceTransparency` compositor/MPS blur bypass (~25–60 MB VRAM), `SLSSetDebugOptions` entitlement gate, DCP `RELEASE` stubs |
