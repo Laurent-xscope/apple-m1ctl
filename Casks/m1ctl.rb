@@ -1,48 +1,43 @@
 cask "m1ctl" do
-  version "1.4.0"
-  sha256 "0d290df85c8830a333dd931c4759ef89816d48a082c8886152f401344f22a8eb"
+  version "1.6.0"
+  sha256 :no_check # Update with `shasum -a 256 dist/m1ctl-1.6.0-arm64-apple-darwin.tar.gz` on release
 
-  url "https://github.com/Laurent-xscope/apple-m1ctl/releases/download/v#{version}/m1ctl-darwin-arm64.tar.gz"
-  name "apple-m1ctl"
-  desc "Interactive TUI & low-level Apple Silicon M1 (T8103) CPU, Fabric DVFS & kernel controller"
+  url "https://github.com/Laurent-xscope/apple-m1ctl/releases/download/v#{version}/m1ctl-#{version}-arm64-apple-darwin.tar.gz"
+  name "m1ctl"
+  desc "Userspace power, thermal, clock, GPU, fan & scheduler control for Apple Silicon Macs (M1-M4)"
   homepage "https://github.com/Laurent-xscope/apple-m1ctl"
 
-  livecheck do
-    url :url
-    strategy :github_latest
-  end
-
+  depends_on macos: ">= :ventura"
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
 
   binary "m1ctl"
+  binary "m1ctl-ent",  target: "#{HOMEBREW_PREFIX}/libexec/m1ctl/m1ctl-ent"
+  binary "m1ctl-root", target: "#{HOMEBREW_PREFIX}/libexec/m1ctl/m1ctl-root"
 
   postflight do
     system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", staged_path.to_s],
-                   sudo: false
+                   args: ["-dr", "com.apple.quarantine",
+                          "#{staged_path}/m1ctl",
+                          "#{staged_path}/m1ctl-ent",
+                          "#{staged_path}/m1ctl-root"],
+                   must_succeed: false
     system_command "/usr/bin/codesign",
-                   args: ["--force", "--sign", "-", "#{staged_path}/m1ctl", "#{staged_path}/m1ctl-root"],
-                   sudo: false
+                   args: ["-s", "-", "--force", "#{staged_path}/m1ctl"],
+                   must_succeed: true
     system_command "/usr/bin/codesign",
-                   args: ["--force", "--sign", "-", "--entitlements", "#{staged_path}/entitlements.plist",
+                   args: ["-s", "-", "--force", "#{staged_path}/m1ctl-root"],
+                   must_succeed: true
+    system_command "/usr/bin/codesign",
+                   args: ["-s", "-", "--force", "--preserve-metadata=entitlements",
                           "#{staged_path}/m1ctl-ent"],
-                   sudo: false
+                   must_succeed: true
   end
 
   caveats <<~EOS
-    apple-m1ctl controls low-level Apple Silicon PMGR, PMP, CLPC, SMC, and XNU interfaces.
-
-    Quick Start:
-      m1ctl                  # Launch interactive TUI dashboard (read-only)
-      sudo m1ctl             # Launch interactive TUI with full write controls
-      m1ctl status           # Styled CLI telemetry snapshot
-      m1ctl update           # Check / upgrade to latest release (or: brew upgrade --cask m1ctl)
-
-    Notes:
-      - Requires SIP disabled (csrutil disable) for kernel/IOKit writes.
-      - For full private entitlements (CLPC GameMode, SMC sensors/charge bypass, PPM),
-        boot with: sudo nvram boot-args="amfi_get_out_of_my_way=1 -v"
-      - With AMFI enabled, m1ctl automatically falls back to m1ctl-root (no SIGKILL).
+    m1ctl has been installed with dual-mode launch:
+      • Read telemetry (unprivileged):  m1ctl status
+      • Live tuning / interactive TUI:  sudo m1ctl tui
+      • Maximum performance profile:    sudo m1ctl profile high
+      • Restore macOS defaults:         sudo m1ctl profile default
   EOS
 end

@@ -20,5 +20,9 @@
 	<true/>
 	<key>com.apple.private.smcsensor.user-access</key>
 	<true/>
+	<key>com.apple.developer.metal.performance-state-assertion</key>
+	<true/>
+	<key>com.apple.private.ioaccelmemoryinfo</key>
+	<true/>
 </dict>
 </plist>

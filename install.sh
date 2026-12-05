@@ -1,56 +1,68 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="Laurent-xscope/apple-m1ctl"
-ARCHIVE="m1ctl-darwin-arm64.tar.gz"
+REPO="${M1CTL_REPO:-Laurent-xscope/apple-m1ctl}"
+PREFIX="${PREFIX:-/usr/local}"
+BIN_DIR="${PREFIX}/bin"
+LIBEXEC_DIR="${PREFIX}/libexec/m1ctl"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
-  echo "error: apple-m1ctl requires macOS on Apple Silicon (arm64)." >&2
-  exit 1
+    echo "error: m1ctl requires macOS on Apple Silicon (arm64)." >&2
+    exit 1
 fi
 
-echo "• Fetching latest release for ${REPO}..."
-TAG=$(curl -fsSL -H "Accept: application/vnd.github+json" \
-  "https://api.github.com/repos/${REPO}/releases/latest" \
-  | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-  | head -n 1)
+echo "==> Checking latest release for ${REPO}..."
+API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+RELEASE_JSON="$(curl -fsSL "$API_URL")"
+TAG="$(printf '%s' "$RELEASE_JSON" | awk -F'"' '/"tag_name":/{print $4; exit}')"
+ASSET_URL="$(printf '%s' "$RELEASE_JSON" | awk -F'"' '/"browser_download_url":.*arm64-apple-darwin\.tar\.gz"/{print $4; exit}')"
+SHA_URL="$(printf '%s' "$RELEASE_JSON" | awk -F'"' '/"browser_download_url":.*arm64-apple-darwin\.tar\.gz\.sha256"/{print $4; exit}')"
 
-if [ -z "${TAG}" ]; then
-  echo "error: failed to resolve latest release tag from GitHub." >&2
-  exit 1
+if [ -z "$TAG" ] || [ -z "$ASSET_URL" ]; then
+    echo "error: failed to locate arm64 release tarball in ${REPO}." >&2
+    exit 1
 fi
 
-URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
-TMPDIR_DL=$(mktemp -d)
-trap 'rm -rf "${TMPDIR_DL}"' EXIT
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "• Downloading ${TAG} (${ARCHIVE})..."
-curl -fsSL "${URL}" -o "${TMPDIR_DL}/${ARCHIVE}"
-tar -xzf "${TMPDIR_DL}/${ARCHIVE}" -C "${TMPDIR_DL}"
+TARBALL="${TMP_DIR}/m1ctl.tar.gz"
+echo "==> Downloading m1ctl ${TAG}..."
+curl -fsSL "$ASSET_URL" -o "$TARBALL"
 
-if [ -d "/opt/homebrew/bin" ] && [ -w "/opt/homebrew/bin" ]; then
-  BIN_DIR="/opt/homebrew/bin"
-  LIB_DIR="/opt/homebrew/opt/m1ctl/libexec"
-elif [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
-  BIN_DIR="/usr/local/bin"
-  LIB_DIR="/usr/local/opt/m1ctl/libexec"
+if [ -n "$SHA_URL" ]; then
+    SHA_FILE="${TMP_DIR}/m1ctl.tar.gz.sha256"
+    curl -fsSL "$SHA_URL" -o "$SHA_FILE"
+    EXPECTED_SHA="$(awk '{print $1; exit}' "$SHA_FILE")"
+    ACTUAL_SHA="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"
+    if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+        echo "error: SHA-256 verification failed! expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
+        exit 1
+    fi
+    echo "==> SHA-256 verified (${ACTUAL_SHA})"
 else
-  BIN_DIR="${HOME}/.local/bin"
-  LIB_DIR="${HOME}/.local/lib/m1ctl"
+    echo "warning: no .sha256 release asset published for ${TAG}; skipping checksum verification." >&2
 fi
 
-mkdir -p "${BIN_DIR}" "${LIB_DIR}"
-cp -f "${TMPDIR_DL}/m1ctl" "${TMPDIR_DL}/m1ctl-ent" "${TMPDIR_DL}/m1ctl-root" "${TMPDIR_DL}/entitlements.plist" "${LIB_DIR}/"
-chmod +x "${LIB_DIR}/m1ctl" "${LIB_DIR}/m1ctl-ent" "${LIB_DIR}/m1ctl-root"
+tar -xzf "$TARBALL" -C "$TMP_DIR"
 
-xattr -dr com.apple.quarantine "${LIB_DIR}" 2>/dev/null || true
-codesign --force --sign - "${LIB_DIR}/m1ctl" "${LIB_DIR}/m1ctl-root" >/dev/null 2>&1 || true
-codesign --force --sign - --entitlements "${LIB_DIR}/entitlements.plist" "${LIB_DIR}/m1ctl-ent" >/dev/null 2>&1 || true
+NEED_SUDO=""
+if [ ! -w "$BIN_DIR" ] 2>/dev/null || [ ! -w "$(dirname "$LIBEXEC_DIR")" ] 2>/dev/null; then
+    NEED_SUDO="sudo"
+fi
 
-ln -sf "${LIB_DIR}/m1ctl" "${BIN_DIR}/m1ctl"
+echo "==> Installing to ${PREFIX}..."
+$NEED_SUDO mkdir -p "$BIN_DIR" "$LIBEXEC_DIR"
+$NEED_SUDO install -m 0755 "${TMP_DIR}/m1ctl-ent" "$LIBEXEC_DIR/m1ctl-ent"
+$NEED_SUDO install -m 0755 "${TMP_DIR}/m1ctl-root" "$LIBEXEC_DIR/m1ctl-root"
+$NEED_SUDO install -m 0755 "${TMP_DIR}/m1ctl" "$BIN_DIR/m1ctl"
+$NEED_SUDO xattr -dr com.apple.quarantine "$BIN_DIR/m1ctl" "$LIBEXEC_DIR/m1ctl-ent" "$LIBEXEC_DIR/m1ctl-root" 2>/dev/null || true
 
-echo "✓ Installed apple-m1ctl ${TAG} -> ${BIN_DIR}/m1ctl"
+$NEED_SUDO codesign -s - --force "$LIBEXEC_DIR/m1ctl-root"
+$NEED_SUDO codesign -s - --force "$BIN_DIR/m1ctl"
+$NEED_SUDO codesign -s - --force --preserve-metadata=entitlements "$LIBEXEC_DIR/m1ctl-ent"
+
 echo ""
-echo "  Run interactive TUI:  sudo m1ctl"
-echo "  Check live status:    m1ctl status"
-echo "  Update anytime:       m1ctl update"
+echo "Installed m1ctl ${TAG} -> ${BIN_DIR}/m1ctl"
+echo "Run:  m1ctl status"
+echo "TUI:  sudo m1ctl tui"
