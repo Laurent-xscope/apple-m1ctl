@@ -252,6 +252,9 @@ enum {
     ACT_PROF_MED,
     ACT_PROF_DEF,
     ACT_PROF_BAT,
+    ACT_EXTRA_UI,
+    ACT_EXTRA_NET,
+    ACT_EXTRA_PURGE,
     ACT_CHARGE,
     ACT_ISOLATE,
     ACT_PCPU_FREQ,
@@ -271,6 +274,7 @@ enum {
 typedef struct {
     TuiTab tab;
     int selected;
+    int scroll_top;
     int paused;
     int show_help;
     int rainbow_phase;
@@ -365,6 +369,11 @@ static void render_header(FrameBuf *fb, const M1TelemetrySnapshot *s, const TuiS
         else if (strcasecmp(s->active_profile, "BATTERY") == 0) prof_col = C_GREEN;
         fb_printf(fb, "  Profile:%s%s%s", prof_col, s->active_profile, C_RESET);
     }
+    if (s->extra_ui_on || s->extra_net_on) {
+        const char *ex_tag = (s->extra_ui_on && s->extra_net_on) ? "UI+NET"
+                           : (s->extra_ui_on ? "UI" : "NET");
+        fb_printf(fb, "  %sExtra:%s%s[%s]%s", C_CYAN, C_BOLD, C_GREEN, ex_tag, C_RESET);
+    }
     if (s->update_available && s->latest_version[0]) {
         fb_printf(fb, "  %s%s[v%s avail: u]%s", C_BOLD, C_YELLOW, s->latest_version, C_RESET);
     }
@@ -408,7 +417,7 @@ static void render_footer(FrameBuf *fb, const M1TelemetrySnapshot *s, const TuiS
 }
 
 /* ---- Tab 1: Interactive Dashboard ---- */
-static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const TuiState *st, int rows) {
+static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, TuiState *st, int rows) {
     double pkg_max = (s->clpc_max_pkg_w > 5.0) ? s->clpc_max_pkg_w : 30.0;
     char pkg_bar[96], therm_bar[96], cpu_bar[96], gpu_bar[96];
     make_bar(pkg_bar, sizeof(pkg_bar), s->pkg_w / pkg_max, 18);
@@ -472,15 +481,14 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
               C_WHITE, s->clpc_therm_w, s->clpc_hip_w, s->clpc_lpm_w, C_RESET);
 
     fb_printf(fb, "\033[K\r\n");
-    fb_printf(fb, " %s%sINTERACTIVE CONTROLS%s  %s(Root required for writes)%s\033[K\r\n",
-              C_BOLD, C_CYAN, C_RESET, C_GRAY, C_RESET);
 
-    struct {
+    typedef struct {
         int id;
         const char *section;
         const char *label;
         char val[64];
-    } items[ACT_COUNT];
+    } DashItem;
+    DashItem items[ACT_COUNT];
 
     int n = 0;
     items[n].id = ACT_PROF_ULTRA;   items[n].section = "PROFILES";  items[n].label = "Profile: Ultra (Max Burst + 105C + AC Lock)";
@@ -500,6 +508,15 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
 
     items[n].id = ACT_PROF_BAT;     items[n].section = NULL;        items[n].label = "Profile: Battery (Eco + Power Saver)";
     snprintf(items[n].val, 64, "%s", strcasecmp(s->active_profile, "battery") == 0 ? "[ACTIVE]" : "Apply"); n++;
+
+    items[n].id = ACT_EXTRA_UI;     items[n].section = "EXTRA TWEAKS"; items[n].label = "Extra: Compositor Turbo (No Blur/Shadows)";
+    snprintf(items[n].val, 64, "%s", s->extra_ui_on ? "< ON >" : "< OFF >"); n++;
+
+    items[n].id = ACT_EXTRA_NET;    items[n].section = NULL;           items[n].label = "Extra: Low-Latency Net (Skywalk + TCP)";
+    snprintf(items[n].val, 64, "%s", s->extra_net_on ? "< ON >" : "< OFF >"); n++;
+
+    items[n].id = ACT_EXTRA_PURGE;  items[n].section = NULL;           items[n].label = "Extra: Purge RAM & Idle VRAM";
+    snprintf(items[n].val, 64, "Execute"); n++;
 
     if (s->has_battery) {
         items[n].id = ACT_CHARGE;   items[n].section = "POWER & DAEMONS"; items[n].label = "AC Charge Bypass (Run Direct on Adapter)";
@@ -553,18 +570,74 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
     items[n].id = ACT_DEEPSLEEP;    items[n].section = NULL;        items[n].label = "DeepSleep (Clamshell/Idle Power-Save)";
     snprintf(items[n].val, 64, "Execute"); n++;
 
+    if (n > 0) {
+        if (st->selected < 0) st->selected = 0;
+        if (st->selected >= n) st->selected = n - 1;
+    }
+
+    typedef struct {
+        int is_section;
+        int item_idx;
+        const char *section_title;
+    } DashLine;
+    DashLine lines[ACT_COUNT + 8];
+    int total_lines = 0;
+    int sel_line = 0;
+
+    for (int i = 0; i < n; i++) {
+        if (items[i].section) {
+            lines[total_lines].is_section = 1;
+            lines[total_lines].item_idx = i;
+            lines[total_lines].section_title = items[i].section;
+            total_lines++;
+        }
+        if (i == st->selected) sel_line = total_lines;
+        lines[total_lines].is_section = 0;
+        lines[total_lines].item_idx = i;
+        lines[total_lines].section_title = NULL;
+        total_lines++;
+    }
+
     int cur_row = 10;
     int max_row = rows - 2;
-    for (int i = 0; i < n && cur_row < max_row; i++) {
-        if (items[i].section && cur_row + 1 < max_row) {
-            fb_printf(fb, "   %s%s%s%s\033[K\r\n", C_BOLD, C_BLUE, items[i].section, C_RESET);
+    int avail = max_row - 10;
+    if (avail < 0) avail = 0;
+
+    if (avail > 0 && total_lines > 0) {
+        int want_top = (sel_line > 0 && lines[sel_line - 1].is_section) ? sel_line - 1 : sel_line;
+        if (want_top < st->scroll_top) st->scroll_top = want_top;
+        if (sel_line >= st->scroll_top + avail) st->scroll_top = sel_line - avail + 1;
+        int max_top = total_lines - avail;
+        if (max_top < 0) max_top = 0;
+        if (st->scroll_top > max_top) st->scroll_top = max_top;
+        if (st->scroll_top < 0) st->scroll_top = 0;
+    } else {
+        st->scroll_top = 0;
+    }
+
+    fb_printf(fb, " %s%sINTERACTIVE CONTROLS%s  %s(Root required for writes)%s",
+              C_BOLD, C_CYAN, C_RESET, C_GRAY, C_RESET);
+    if (avail > 0 && total_lines > avail) {
+        int end_line = st->scroll_top + avail;
+        if (end_line > total_lines) end_line = total_lines;
+        fb_printf(fb, "  %s[%s%d-%d/%d%s]%s",
+                  C_GRAY, C_CYAN, st->scroll_top + 1, end_line, total_lines, C_GRAY, C_RESET);
+    }
+    fb_printf(fb, "\033[K\r\n");
+
+    for (int li = st->scroll_top; li < total_lines && cur_row < max_row; li++) {
+        if (lines[li].is_section) {
+            fb_printf(fb, "   %s%s%s%s\033[K\r\n", C_BOLD, C_BLUE, lines[li].section_title, C_RESET);
             cur_row++;
+            continue;
         }
+        int i = lines[li].item_idx;
+        const DashItem *it = &items[i];
         int sel = (i == st->selected);
-        if (items[i].id == ACT_PROF_ULTRA) {
+        if (it->id == ACT_PROF_ULTRA) {
             char rlabel[2048];
-            m1_format_rainbow_phase(items[i].label, rlabel, sizeof(rlabel), 1, st->rainbow_phase);
-            int pad = 48 - (int)strlen(items[i].label);
+            m1_format_rainbow_phase(it->label, rlabel, sizeof(rlabel), 1, st->rainbow_phase);
+            int pad = 48 - (int)strlen(it->label);
             if (pad < 0) pad = 0;
             int ultra_active = (strcasecmp(s->active_profile, "ultra") == 0);
 
@@ -576,8 +649,8 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
 
             if (ultra_active) {
                 char rval[512];
-                m1_format_rainbow_phase(items[i].val, rval, sizeof(rval), 1, st->rainbow_phase);
-                int vpad = 20 - (int)strlen(items[i].val);
+                m1_format_rainbow_phase(it->val, rval, sizeof(rval), 1, st->rainbow_phase);
+                int vpad = 20 - (int)strlen(it->val);
                 if (vpad < 0) vpad = 0;
                 fb_printf(fb, "%*s", vpad, "");
                 fb_append(fb, rval, strlen(rval));
@@ -586,14 +659,16 @@ static void render_dashboard(FrameBuf *fb, const M1TelemetrySnapshot *s, const T
                 const char *vcol = sel ? (s->ac_connected ? C_WHITE : C_YELLOW)
                                        : (s->ac_connected ? C_CYAN  : C_YELLOW);
                 fb_printf(fb, "%s%s%20s%s%s\033[K\r\n",
-                          sel ? C_BOLD : "", vcol, items[i].val, sel ? " " : "", C_RESET);
+                          sel ? C_BOLD : "", vcol, it->val, sel ? " " : "", C_RESET);
             }
         } else if (sel) {
             fb_printf(fb, " %s%s%s> %-48s %20s %s\033[K\r\n",
-                      C_BG_SEL, C_BOLD, C_WHITE, items[i].label, items[i].val, C_RESET);
+                      C_BG_SEL, C_BOLD, C_WHITE, it->label, it->val, C_RESET);
         } else {
+            int extra_active = (it->id == ACT_EXTRA_UI && s->extra_ui_on) ||
+                               (it->id == ACT_EXTRA_NET && s->extra_net_on);
             fb_printf(fb, "   %-48s %s%20s%s\033[K\r\n",
-                      items[i].label, C_CYAN, items[i].val, C_RESET);
+                      it->label, extra_active ? C_GREEN : C_CYAN, it->val, C_RESET);
         }
         cur_row++;
     }
@@ -706,6 +781,15 @@ static void render_domains(FrameBuf *fb, const M1TelemetrySnapshot *s, int rows)
                   s->gpu_wired_limit_mb, s->gpu_wired_lwm_mb, s->gpu_disable_collector);
         cur_row++;
     }
+    if (cur_row < max_row) {
+        fb_printf(fb, "  Extra Tweaks: ui=%s%s%s (sls=%d)  net=%s%s%s (rx_agg=%d, delack=%d)  free_ram=%s%.0fMB%s\033[K\r\n",
+                  s->extra_ui_on ? C_GREEN : C_GRAY, s->extra_ui_on ? "ON" : "OFF", C_RESET,
+                  s->extra_ui_sls_on,
+                  s->extra_net_on ? C_GREEN : C_GRAY, s->extra_net_on ? "ON" : "OFF", C_RESET,
+                  s->skywalk_rx_agg_host, s->tcp_delayed_ack,
+                  C_CYAN, s->free_ram_mb, C_RESET);
+        cur_row++;
+    }
     while (cur_row < max_row) {
         fb_printf(fb, "\033[K\r\n");
         cur_row++;
@@ -736,6 +820,9 @@ static int map_vis_to_action(const M1TelemetrySnapshot *s, int vis_idx, int *out
     ids[n++] = ACT_PROF_MED;
     ids[n++] = ACT_PROF_DEF;
     ids[n++] = ACT_PROF_BAT;
+    ids[n++] = ACT_EXTRA_UI;
+    ids[n++] = ACT_EXTRA_NET;
+    ids[n++] = ACT_EXTRA_PURGE;
     if (s->has_battery) ids[n++] = ACT_CHARGE;
     ids[n++] = ACT_ISOLATE;
     ids[n++] = ACT_PCPU_FREQ;
@@ -784,6 +871,24 @@ static void handle_action(TuiState *st, const M1TelemetrySnapshot *s, int key) {
             break;
         case ACT_PROF_BAT:
             if (enter) { rc = m1_apply_profile_quiet("battery", msg, sizeof(msg)); set_toast(st, rc != 0, "%s", msg); }
+            break;
+        case ACT_EXTRA_UI:
+            if (enter || dir != 0) {
+                rc = m1_set_extra_ui_quiet(!s->extra_ui_on, msg, sizeof(msg));
+                set_toast(st, rc != 0, "%s", msg);
+            }
+            break;
+        case ACT_EXTRA_NET:
+            if (enter || dir != 0) {
+                rc = m1_set_extra_net_quiet(!s->extra_net_on, msg, sizeof(msg));
+                set_toast(st, rc != 0, "%s", msg);
+            }
+            break;
+        case ACT_EXTRA_PURGE:
+            if (enter) {
+                rc = m1_extra_purge_quiet(msg, sizeof(msg));
+                set_toast(st, rc != 0, "%s", msg);
+            }
             break;
         case ACT_CHARGE:
             if (enter || dir != 0) {
@@ -1017,6 +1122,7 @@ int cmd_tui(void) {
 
         int act_count = ACT_COUNT;
         map_vis_to_action(&snap, 0, &act_count);
+        if (act_count > 0 && st.selected >= act_count) st.selected = act_count - 1;
 
         if (k == 'q' || k == 'Q' || k == KEY_ESC) {
             g_running = 0;

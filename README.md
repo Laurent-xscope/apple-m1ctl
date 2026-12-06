@@ -1,6 +1,15 @@
-# `m1ctl` — Apple Silicon Power, Thermal, Clock & Scheduler Control (`v1.7.0`)
+# `m1ctl` — Apple Silicon Power, Thermal, Clock & Scheduler Control (`v1.8.0`)
 
 `m1ctl` is a zero-dependency C11 userspace CLI + interactive TUI for Apple Silicon Macs (`M1` through `M4`, Base / Pro / Max / Ultra, laptops and desktops). It dynamically discovers your machine's `IODeviceTree` DVFS tables, `ApplePMGR` clock domains, `AppleCLPC` package power limits, `ApplePMP` domains, `AppleSMC` sensors/fans, and `AGX` GPU state via native IOKit, `IOReport`, and `sysctl` — no kernel extensions or external libraries required.
+
+## Highlights in v1.8.0
+
+- **Stackable Extra Tweaks (`m1ctl extra <status|on|off|ui|net|purge>`) & Memory Purge (`m1ctl mem purge`)**: Independent tuning controls that stack cleanly alongside any active profile (`ultra` / `high` / `medium` / `default` / `battery`) using three empirically verified levers:
+  1. **Compositor Turbo (`ui`)**: Toggles Accessibility `reduceTransparency` (`com.apple.universalaccess`) to skip `SkyLight` / `WindowServer` Metal Gaussian backdrop blurs and `MPSImage*` desktop-effects passes, and when `com.apple.private.CoreGraphics.debugging` is permitted (`m1ctl-ent`), applies `SLSSetDebugOptions` to disable global window shadows (`0x4000`), server blur passes, and aggressive CA surface retention.
+  2. **Low-Latency Net (`net`)**: Sets `kern.skywalk.flowswitch.rx_agg_tcp_host=0` (disables FlowSwitch host-stack TCP RX coalescing) and `net.inet.tcp.delayed_ack=0` (immediate TCP ACKs without delayed/stretch-ACK stalls).
+  3. **RAM & Idle VRAM Purge (`purge` / `m1ctl mem purge`)**: Combines root syscall `#455` (`_vfs_purge` clean UBC file-cache & VM pager reclaim) with `AGX` `s_purge_all_vid_memory` (IOKit selector `2`) to purge idle GPU VRAM.
+- **TUI `EXTRA TWEAKS`, Scrolling Viewport & Telemetry (`m1ctl tui`)**: Adds a dedicated `EXTRA TWEAKS` section right after `PROFILES`, displays a compact `Extra:[UI]`, `Extra:[NET]`, or `Extra:[UI+NET]` badge in the header, reports `Extra Tweaks` (`ui`, `sls`, `net`, `rx_agg`, `delack`, `free_ram`) in Tab 4 (`PMP & Sysctls`), and adds Dashboard viewport scrolling so all controls remain accessible on 30-row and smaller terminals.
+- **Network Sysctl Audit**: `scripts/audit_power_knobs.sh` now also audits `kern.skywalk.flowswitch.rx_agg_tcp_host` and `net.inet.tcp.delayed_ack`.
 
 ## Highlights in v1.7.0
 
@@ -44,6 +53,12 @@ sudo ./bin/m1ctl profile battery  # Eco power-saving limits
 # Boost a running PID or command
 sudo ./bin/m1ctl boost --pid <pid>
 sudo ./bin/m1ctl boost --ultra -- <cmd>
+
+# Stackable Extra Tweaks & Memory Purge
+sudo ./bin/m1ctl extra status
+sudo ./bin/m1ctl extra on            # Compositor Turbo + Low-Latency Net
+sudo ./bin/m1ctl extra off
+sudo ./bin/m1ctl mem purge           # Flush clean UBC/VM RAM + idle AGX VRAM
 ```
 
 ## CLI Reference
@@ -51,8 +66,10 @@ sudo ./bin/m1ctl boost --ultra -- <cmd>
 | Command | Description |
 |---|---|
 | `m1ctl status` | Full system, CPU domain, XNU/APFS, GPU, fan, CLPC, PMP, SMC & keepalive snapshot |
-| `m1ctl tui` | Interactive ANSI/VT100 live dashboard (`[1-4]` views, arrows/hjkl to adjust, rainbow `ULTRA` UI) |
+| `m1ctl tui` | Interactive ANSI/VT100 live dashboard (`[1-4]` views, scrollable controls + `EXTRA TWEAKS`, rainbow `ULTRA` UI) |
 | `m1ctl profile <ultra\|high\|medium\|default\|battery>` | Apply or restore coordinated power, clock, GPU, and scheduler profile (`ultra` is AC-locked) |
+| `m1ctl extra <status\|on\|off\|ui\|net\|purge>` | Inspect or toggle stackable Extra Tweaks (Compositor Turbo UI, Skywalk+TCP low-latency net, RAM+VRAM purge) |
+| `m1ctl mem purge` | Purge clean UBC/VM page cache (`_vfs_purge`) and idle AGX VRAM |
 | `m1ctl boost [--ultra] [--pid <pid> \| <cmd>]` | Boost an existing process PID or run a command under elevated performance (`--ultra` on AC) |
 | `m1ctl gpu <status\|purge\|pstate\|wired>` | Inspect AGX stats, purge idle VRAM, toggle P-State, or set wired limit |
 | `m1ctl fan <status\|auto\|rpm>` | Inspect fans or set manual RPM / auto curve on active-cooled Macs |

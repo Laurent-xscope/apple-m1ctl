@@ -6,7 +6,7 @@ echo "Host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown) | 
 echo "Boot args: $(sysctl -n kern.bootargs 2>/dev/null || echo none)"
 echo ""
 
-echo "--- 1. XNU / IOGPU / APFS Sysctls ---"
+echo "--- 1. XNU / IOGPU / APFS / Net Sysctls ---"
 for key in \
     kern.timer.coalescing_enabled \
     kern.sched_rt_avoid_cpu0 \
@@ -17,6 +17,8 @@ for key in \
     kern.ipc.throttle_best_effort \
     vfs.generic.apfs.oc_dirty_threshold \
     vfs.generic.apfs.unwritten_freeze_threshold \
+    kern.skywalk.flowswitch.rx_agg_tcp_host \
+    net.inet.tcp.delayed_ack \
     debug.lowpri_throttle_enabled \
     debug.noidle \
     debug.iogpu.disable_collector \

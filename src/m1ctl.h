@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define M1CTL_VERSION    "1.7.0"
+#define M1CTL_VERSION    "1.8.0"
 #define M1CTL_REPO       "Laurent-xscope/apple-m1ctl"
 #define M1CTL_TAP_CASK   "laurent-xscope/tap/m1ctl"
 
@@ -167,6 +167,14 @@ typedef struct {
     char active_profile[32];
     int ultra_active;
 
+    /* Extra Tweaks (stackable alongside any profile) */
+    int extra_ui_on;           /* 1=Compositor Turbo (reduceTransparency + SLS shadows/blur/purgeable) */
+    int extra_ui_sls_on;       /* 1=SLSSetDebugOptions 0x4000 shadow-off active */
+    int extra_net_on;          /* 1=Skywalk rx_agg_tcp_host=0 & tcp.delayed_ack=0 */
+    int skywalk_rx_agg_host;
+    int tcp_delayed_ack;
+    double free_ram_mb;
+
     /* Update info (non-blocking cached) */
     char latest_version[32];
     int update_available;
@@ -186,6 +194,9 @@ int  m1_deepsleep_quiet(int restore_on_wake, char *msg_buf, size_t msg_sz);
 int  m1_gpu_purge_quiet(char *msg_buf, size_t msg_sz);
 int  m1_set_gpu_pstate_quiet(const char *mode, char *msg_buf, size_t msg_sz);
 int  m1_set_fan_quiet(const char *mode_or_rpm, char *msg_buf, size_t msg_sz);
+int  m1_set_extra_ui_quiet(int on, char *msg_buf, size_t msg_sz);
+int  m1_set_extra_net_quiet(int on, char *msg_buf, size_t msg_sz);
+int  m1_extra_purge_quiet(char *msg_buf, size_t msg_sz);
 void m1_format_rainbow_phase(const char *text, char *out, size_t out_sz, int bold, int phase);
 
 /* ---- Update Checker & Self-Updater ---- */

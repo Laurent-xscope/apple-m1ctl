@@ -6,12 +6,15 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
 #include <libproc.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
 #include <math.h>
 #include <pthread/qos.h>
 #include <pwd.h>
@@ -3658,6 +3661,197 @@ int cmd_update(int check_only) {
     return 0;
 }
 
+/* ---- 8b. Extra Tweaks Low-Level Helpers (Compositor Turbo, SkyLight, Free RAM) ---- */
+typedef int32_t (*sls_get_debug_opts_fn)(uint32_t *out_opts);
+typedef int32_t (*sls_set_debug_opts_fn)(uint32_t opts);
+
+static void *g_skylight_handle = NULL;
+static int g_skylight_probed = 0;
+static sls_get_debug_opts_fn g_sls_get_debug_opts = NULL;
+static sls_set_debug_opts_fn g_sls_set_debug_opts = NULL;
+
+static int starts_with_ci(const char *s, const char *pfx) {
+    if (!s || !pfx) return 0;
+    while (*pfx) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*pfx)) return 0;
+        s++;
+        pfx++;
+    }
+    return 1;
+}
+
+static int resolve_console_uid_gid(uid_t *out_uid, gid_t *out_gid) {
+    if (!out_uid || !out_gid) return 0;
+    if (geteuid() != 0) {
+        *out_uid = getuid();
+        *out_gid = getgid();
+        return 1;
+    }
+    const char *suid = getenv("SUDO_UID");
+    const char *sgid = getenv("SUDO_GID");
+    uint32_t u = 0, g = 0;
+    if (suid && suid[0] && parse_u32_strict(suid, &u) == 0 && u > 0) {
+        if (sgid && sgid[0] && parse_u32_strict(sgid, &g) == 0 && g > 0) {
+            *out_uid = (uid_t)u;
+            *out_gid = (gid_t)g;
+            return 1;
+        }
+        struct passwd *pw = getpwuid((uid_t)u);
+        if (pw && pw->pw_gid > 0) {
+            *out_uid = (uid_t)u;
+            *out_gid = pw->pw_gid;
+            return 1;
+        }
+    }
+    struct stat st;
+    if (stat("/dev/console", &st) == 0 && st.st_uid > 0) {
+        gid_t cg = st.st_gid;
+        if (cg == 0) {
+            struct passwd *pw = getpwuid(st.st_uid);
+            if (pw && pw->pw_gid > 0) cg = pw->pw_gid;
+        }
+        *out_uid = st.st_uid;
+        *out_gid = cg;
+        return 1;
+    }
+    return 0;
+}
+
+static int run_as_user_argv(uid_t uid, gid_t gid, const char *path, char *const argv[],
+                            char *out_buf, size_t out_sz) {
+    int pfd[2] = { -1, -1 };
+    if (out_buf && out_sz > 0) {
+        out_buf[0] = '\0';
+        if (pipe(pfd) != 0) return -1;
+    }
+
+    char home_dir[PATH_MAX] = {0};
+    if (geteuid() == 0 && uid > 0) {
+        struct passwd *pw = getpwuid(uid);
+        if (pw && pw->pw_dir && pw->pw_dir[0]) {
+            snprintf(home_dir, sizeof(home_dir), "%s", pw->pw_dir);
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (pfd[1] >= 0) {
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[0]);
+            close(pfd[1]);
+        } else if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+        }
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        close_inherited_fds();
+        if (geteuid() == 0 && uid > 0) {
+            if (setgid(gid) != 0 || setuid(uid) != 0) _exit(126);
+            if (home_dir[0]) setenv("HOME", home_dir, 1);
+        }
+        execv(path, argv);
+        _exit(127);
+    }
+    if (pfd[1] >= 0) close(pfd[1]);
+    if (pfd[0] >= 0) {
+        size_t total = 0;
+        while (total + 1 < out_sz) {
+            ssize_t r = read(pfd[0], out_buf + total, out_sz - 1 - total);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            total += (size_t)r;
+        }
+        out_buf[total] = '\0';
+        close(pfd[0]);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int read_reduce_transparency(void) {
+    uid_t uid = 0;
+    gid_t gid = 0;
+    if (!resolve_console_uid_gid(&uid, &gid)) return 0;
+    char *av[] = {
+        "/usr/bin/defaults", "read", "com.apple.universalaccess", "reduceTransparency", NULL
+    };
+    char buf[64] = {0};
+    if (run_as_user_argv(uid, gid, "/usr/bin/defaults", av, buf, sizeof(buf)) != 0) {
+        return 0;
+    }
+    const char *p = buf;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '1' || starts_with_ci(p, "true") || starts_with_ci(p, "YES")) {
+        return 1;
+    }
+    return 0;
+}
+
+static int write_reduce_transparency(int on) {
+    uid_t uid = 0;
+    gid_t gid = 0;
+    if (!resolve_console_uid_gid(&uid, &gid)) return -1;
+    char *av[] = {
+        "/usr/bin/defaults", "write", "com.apple.universalaccess",
+        "reduceTransparency", "-bool", on ? "true" : "false", NULL
+    };
+    return run_as_user_argv(uid, gid, "/usr/bin/defaults", av, NULL, 0);
+}
+
+static void ensure_skylight_loaded(void) {
+    if (g_skylight_probed) return;
+    g_skylight_probed = 1;
+    g_skylight_handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    if (!g_skylight_handle) return;
+    void *s_get = dlsym(g_skylight_handle, "SLSGetDebugOptions");
+    void *s_set = dlsym(g_skylight_handle, "SLSSetDebugOptions");
+    if (s_get) memcpy(&g_sls_get_debug_opts, &s_get, sizeof(g_sls_get_debug_opts));
+    if (s_set) memcpy(&g_sls_set_debug_opts, &s_set, sizeof(g_sls_set_debug_opts));
+}
+
+static int sls_get_debug_options(uint32_t *out_opts) {
+    if (!out_opts) return -1;
+    ensure_skylight_loaded();
+    if (!g_sls_get_debug_opts) return -1;
+    uint32_t v = 0;
+    if (g_sls_get_debug_opts(&v) != 0) return -1;
+    *out_opts = v;
+    return 0;
+}
+
+static int sls_set_debug_options(uint32_t opts) {
+    ensure_skylight_loaded();
+    if (!g_sls_set_debug_opts) return -1;
+    return (g_sls_set_debug_opts(opts) == 0) ? 0 : -1;
+}
+
+static double get_free_ram_mb(void) {
+    mach_port_t host = mach_host_self();
+    vm_statistics64_data_t vm;
+    memset(&vm, 0, sizeof(vm));
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    vm_size_t page_sz = vm_page_size;
+    if (page_sz == 0) {
+        (void)host_page_size(host, &page_sz);
+    }
+    (void)mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) return 0.0;
+    double free_pages = (double)vm.free_count + (double)vm.speculative_count;
+    return (free_pages * (double)page_sz) / (1024.0 * 1024.0);
+}
+
 /* ---- 9. Structured Snapshot Collector (used by both status & TUI) ---- */
 void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
     memset(s, 0, sizeof(*s));
@@ -3852,6 +4046,17 @@ void m1_collect_snapshot(M1TelemetrySnapshot *s, int power_sample_ms) {
             s->power_ok = 1;
         }
     }
+
+    /* Extra Tweaks (stackable alongside any profile) */
+    s->free_ram_mb = get_free_ram_mb();
+    s->skywalk_rx_agg_host = 2;
+    s->tcp_delayed_ack = 3;
+    (void)sysctl_i32_get("kern.skywalk.flowswitch.rx_agg_tcp_host", &s->skywalk_rx_agg_host);
+    (void)sysctl_i32_get("net.inet.tcp.delayed_ack", &s->tcp_delayed_ack);
+    s->extra_net_on = (s->skywalk_rx_agg_host == 0 && s->tcp_delayed_ack == 0) ? 1 : 0;
+    uint32_t sls_opts = 0;
+    s->extra_ui_sls_on = (sls_get_debug_options(&sls_opts) == 0 && (sls_opts & 0x4000U) != 0) ? 1 : 0;
+    s->extra_ui_on = (read_reduce_transparency() || s->extra_ui_sls_on) ? 1 : 0;
 
     /* Accurate profile inference (checks ULTRA statefile + CPU fixed clocks + sysctls + CLPC) */
     int cpu_fixed = (s->pcpu_fixed_mhz > 0 || s->ecpu_fixed_mhz > 0);
@@ -4292,6 +4497,300 @@ int m1_deepsleep_quiet(int restore_on_wake, char *msg_buf, size_t msg_sz) {
     return 0;
 }
 
+/* ---- 10c. Extra Tweaks (Compositor Turbo, Low-Latency Net, One-Shot RAM+VRAM Purge) ---- */
+int m1_set_extra_ui_quiet(int on, char *msg_buf, size_t msg_sz) {
+    int rt_rc = write_reduce_transparency(on ? 1 : 0);
+    int sls_rc = 0;
+    if (on) {
+        sls_rc |= sls_set_debug_options(0x00004100U); /* global window shadows OFF */
+        sls_rc |= sls_set_debug_options(0x8000004CU); /* server_blur_method = 0 */
+        sls_rc |= sls_set_debug_options(0x80000118U); /* gWSSurfaceCAPurgeableOption = 0 */
+        if (rt_rc != 0 && sls_rc != 0) {
+            if (msg_buf && msg_sz > 0) {
+                snprintf(msg_buf, msg_sz, "Compositor Turbo ON failed (cannot resolve console user / write defaults)");
+            }
+            return 1;
+        }
+        if (msg_buf && msg_sz > 0) {
+            if (sls_rc == 0) {
+                snprintf(msg_buf, msg_sz, "Compositor Turbo ON (reduceTransparency + no shadows/blur + CA purgeable)");
+            } else {
+                snprintf(msg_buf, msg_sz, "Compositor Turbo ON (reduceTransparency; shadows/blur need AMFI off)");
+            }
+        }
+        return 0;
+    }
+
+    sls_rc |= sls_set_debug_options(0x00000100U); /* restore stock global flags */
+    sls_rc |= sls_set_debug_options(0x80000145U); /* server_blur_method = 2 */
+    sls_rc |= sls_set_debug_options(0x80000119U); /* gWSSurfaceCAPurgeableOption = 1 */
+    if (rt_rc != 0 && sls_rc != 0) {
+        if (msg_buf && msg_sz > 0) {
+            snprintf(msg_buf, msg_sz, "Compositor Turbo OFF failed (cannot resolve console user / write defaults)");
+        }
+        return 1;
+    }
+    if (msg_buf && msg_sz > 0) {
+        snprintf(msg_buf, msg_sz, "Compositor Turbo OFF (stock macOS transparency, shadows & blur restored)");
+    }
+    return 0;
+}
+
+static int extra_net_impl(int on, int quiet, char *msg_buf, size_t msg_sz) {
+    if (geteuid() != 0) {
+        if (msg_buf && msg_sz > 0) {
+            snprintf(msg_buf, msg_sz, "Requires root — press 's' to relaunch with sudo m1ctl");
+        }
+        return 1;
+    }
+    int rc = 0;
+    if (on) {
+        rc |= sysctl_i32_set_q("kern.skywalk.flowswitch.rx_agg_tcp_host", 0, quiet);
+        rc |= sysctl_i32_set_q("net.inet.tcp.delayed_ack", 0, quiet);
+        if (msg_buf && msg_sz > 0) {
+            if (rc == 0) {
+                snprintf(msg_buf, msg_sz, "Low-Latency Net ON (rx_agg_tcp_host=0, delayed_ack=0)");
+            } else {
+                snprintf(msg_buf, msg_sz, "Low-Latency Net ON failed (sysctl write error)");
+            }
+        }
+    } else {
+        rc |= sysctl_i32_set_q("kern.skywalk.flowswitch.rx_agg_tcp_host", 2, quiet);
+        rc |= sysctl_i32_set_q("net.inet.tcp.delayed_ack", 3, quiet);
+        if (msg_buf && msg_sz > 0) {
+            if (rc == 0) {
+                snprintf(msg_buf, msg_sz, "Low-Latency Net OFF (rx_agg_tcp_host=2, delayed_ack=3)");
+            } else {
+                snprintf(msg_buf, msg_sz, "Low-Latency Net OFF failed (sysctl write error)");
+            }
+        }
+    }
+    return rc ? 1 : 0;
+}
+
+int m1_set_extra_net_quiet(int on, char *msg_buf, size_t msg_sz) {
+    return extra_net_impl(on, 1, msg_buf, msg_sz);
+}
+
+int m1_extra_purge_quiet(char *msg_buf, size_t msg_sz) {
+    if (geteuid() != 0) {
+        if (msg_buf && msg_sz > 0) {
+            snprintf(msg_buf, msg_sz, "Requires root — press 's' to relaunch with sudo m1ctl");
+        }
+        return 1;
+    }
+    const char *purge_exe = (access("/usr/sbin/purge", X_OK) == 0) ? "/usr/sbin/purge" : "/usr/bin/purge";
+    if (access(purge_exe, X_OK) != 0) {
+        if (msg_buf && msg_sz > 0) {
+            snprintf(msg_buf, msg_sz, "RAM purge binary not found (/usr/sbin/purge)");
+        }
+        return 1;
+    }
+
+    double before_mb = get_free_ram_mb();
+    sync();
+    char *av_purge[] = { (char *)purge_exe, NULL };
+    char purge_out[128] = {0};
+    if (run_argv(purge_exe, av_purge, purge_out, sizeof(purge_out)) != 0) {
+        if (msg_buf && msg_sz > 0) {
+            snprintf(msg_buf, msg_sz, "RAM purge failed executing %s", purge_exe);
+        }
+        return 1;
+    }
+    (void)m1_gpu_purge_quiet(NULL, 0);
+    double after_mb = get_free_ram_mb();
+    double delta_mb = after_mb - before_mb;
+    if (fabs(delta_mb) < 0.5) delta_mb = 0.0;
+
+    if (msg_buf && msg_sz > 0) {
+        snprintf(msg_buf, msg_sz, "Purged RAM & VRAM: free %.0f MB → %.0f MB (%+.0f MB)",
+                 before_mb, after_mb, delta_mb);
+    }
+    return 0;
+}
+
+static void read_extra_state(int *out_rt, int *out_sls_on, int *out_rx_agg,
+                             int *out_delayed_ack, double *out_free_ram_mb) {
+    int rt = read_reduce_transparency();
+    uint32_t sls_opts = 0;
+    int sls_on = (sls_get_debug_options(&sls_opts) == 0 && (sls_opts & 0x4000U) != 0) ? 1 : 0;
+    int rx_agg = 2;
+    int dack = 3;
+    (void)sysctl_i32_get("kern.skywalk.flowswitch.rx_agg_tcp_host", &rx_agg);
+    (void)sysctl_i32_get("net.inet.tcp.delayed_ack", &dack);
+    double free_mb = get_free_ram_mb();
+    if (out_rt) *out_rt = rt;
+    if (out_sls_on) *out_sls_on = sls_on;
+    if (out_rx_agg) *out_rx_agg = rx_agg;
+    if (out_delayed_ack) *out_delayed_ack = dack;
+    if (out_free_ram_mb) *out_free_ram_mb = free_mb;
+}
+
+static void print_extra_ui_line(int rt, int sls_on) {
+    if (rt && sls_on) {
+        printf("  %-26s %sON (reduceTransparency + SLS no-shadows/blur)%s\n",
+               "compositor_turbo (ui)", C_GREEN, C_RESET);
+    } else if (rt) {
+        printf("  %-26s %sON (reduceTransparency only)%s\n",
+               "compositor_turbo (ui)", C_GREEN, C_RESET);
+    } else if (sls_on) {
+        printf("  %-26s %sON (SLS no-shadows/blur only)%s\n",
+               "compositor_turbo (ui)", C_CYAN, C_RESET);
+    } else {
+        printf("  %-26s %sOFF%s\n",
+               "compositor_turbo (ui)", C_DIM, C_RESET);
+    }
+}
+
+static void print_extra_net_line(int rx_agg, int dack) {
+    if (rx_agg == 0 && dack == 0) {
+        printf("  %-26s %sON (rx_agg_tcp_host=0 · delayed_ack=0)%s\n",
+               "low_latency_net  (net)", C_GREEN, C_RESET);
+    } else {
+        printf("  %-26s %sOFF (rx_agg_tcp_host=%d · delayed_ack=%d)%s\n",
+               "low_latency_net  (net)", C_DIM, rx_agg, dack, C_RESET);
+    }
+}
+
+static void print_extra_ram_line(double free_mb) {
+    printf("  %-26s %s%.0f MB free%s %s(run 'sudo m1ctl extra purge')%s\n",
+           "free_ram         (purge)", C_CYAN, free_mb, C_RESET, C_DIM, C_RESET);
+}
+
+static int cmd_extra_status(void) {
+    int rt = 0, sls_on = 0, rx_agg = 2, dack = 3;
+    double free_mb = 0.0;
+    read_extra_state(&rt, &sls_on, &rx_agg, &dack, &free_mb);
+    print_section("Extra Tweaks (Stackable)");
+    print_extra_ui_line(rt, sls_on);
+    print_extra_net_line(rx_agg, dack);
+    print_extra_ram_line(free_mb);
+    return 0;
+}
+
+static int cmd_extra(int argc, char **argv) {
+    const char *sub = (argc >= 3) ? argv[2] : "status";
+    if (strcmp(sub, "status") == 0) {
+        return cmd_extra_status();
+    } else if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 || strcmp(sub, "help") == 0) {
+        printf("usage: m1ctl extra <status|on|off|ui <on|off|status>|net <on|off|status>|purge>\n");
+        return 0;
+    } else if (strcmp(sub, "on") == 0) {
+        if (geteuid() != 0) {
+            fprintf(stderr, "%s✗%s 'm1ctl extra on' requires sudo (run: sudo m1ctl extra on)\n", C_RED, C_RESET);
+            return 1;
+        }
+        printf("\n%s•%s Enabling Extra Tweaks (Compositor Turbo + Low-Latency Net + Purge)...\n", C_CYAN, C_RESET);
+        char msg[256] = {0};
+        int rc = 0;
+        if (m1_set_extra_ui_quiet(1, msg, sizeof(msg)) == 0) {
+            printf("  %s✓%s %s\n", C_GREEN, C_RESET, msg);
+        } else {
+            fprintf(stderr, "  %s✗%s %s\n", C_RED, C_RESET, msg);
+            rc = 1;
+        }
+        rc |= extra_net_impl(1, 0, NULL, 0);
+        if (m1_extra_purge_quiet(msg, sizeof(msg)) == 0) {
+            printf("  %s✓%s %s\n", C_GREEN, C_RESET, msg);
+        } else {
+            fprintf(stderr, "  %s✗%s %s\n", C_RED, C_RESET, msg);
+            rc = 1;
+        }
+        return rc ? 1 : 0;
+    } else if (strcmp(sub, "off") == 0) {
+        if (geteuid() != 0) {
+            fprintf(stderr, "%s✗%s 'm1ctl extra off' requires sudo (run: sudo m1ctl extra off)\n", C_RED, C_RESET);
+            return 1;
+        }
+        printf("\n%s•%s Disabling Extra Tweaks (stock UI & network)...\n", C_CYAN, C_RESET);
+        char msg[256] = {0};
+        int rc = 0;
+        if (m1_set_extra_ui_quiet(0, msg, sizeof(msg)) == 0) {
+            printf("  %s✓%s %s\n", C_GREEN, C_RESET, msg);
+        } else {
+            fprintf(stderr, "  %s✗%s %s\n", C_RED, C_RESET, msg);
+            rc = 1;
+        }
+        rc |= extra_net_impl(0, 0, NULL, 0);
+        return rc ? 1 : 0;
+    } else if (strcmp(sub, "ui") == 0) {
+        const char *act = (argc >= 4) ? argv[3] : "status";
+        if (strcmp(act, "status") == 0) {
+            int rt = 0, sls_on = 0;
+            read_extra_state(&rt, &sls_on, NULL, NULL, NULL);
+            print_extra_ui_line(rt, sls_on);
+            return 0;
+        } else if (strcmp(act, "on") == 0 || strcmp(act, "off") == 0) {
+            char msg[256] = {0};
+            int on = (strcmp(act, "on") == 0) ? 1 : 0;
+            if (m1_set_extra_ui_quiet(on, msg, sizeof(msg)) != 0) {
+                fprintf(stderr, "%s✗%s %s\n", C_RED, C_RESET, msg);
+                return 1;
+            }
+            printf("  %s✓%s %s\n", C_GREEN, C_RESET, msg);
+            return 0;
+        }
+        fprintf(stderr, "usage: m1ctl extra ui <on|off|status>\n");
+        return 1;
+    } else if (strcmp(sub, "net") == 0) {
+        const char *act = (argc >= 4) ? argv[3] : "status";
+        if (strcmp(act, "status") == 0) {
+            int rx_agg = 2, dack = 3;
+            read_extra_state(NULL, NULL, &rx_agg, &dack, NULL);
+            print_extra_net_line(rx_agg, dack);
+            return 0;
+        } else if (strcmp(act, "on") == 0 || strcmp(act, "off") == 0) {
+            if (geteuid() != 0) {
+                fprintf(stderr, "%s✗%s 'm1ctl extra net %s' requires sudo (run: sudo m1ctl extra net %s)\n",
+                        C_RED, C_RESET, act, act);
+                return 1;
+            }
+            return extra_net_impl(strcmp(act, "on") == 0, 0, NULL, 0);
+        }
+        fprintf(stderr, "usage: sudo m1ctl extra net <on|off|status>\n");
+        return 1;
+    } else if (strcmp(sub, "purge") == 0) {
+        if (geteuid() != 0) {
+            fprintf(stderr, "%s✗%s 'm1ctl extra purge' requires sudo (run: sudo m1ctl extra purge)\n", C_RED, C_RESET);
+            return 1;
+        }
+        char msg[256] = {0};
+        if (m1_extra_purge_quiet(msg, sizeof(msg)) != 0) {
+            fprintf(stderr, "%s✗%s %s\n", C_RED, C_RESET, msg);
+            return 1;
+        }
+        printf("  %s✓%s %s\n", C_GREEN, C_RESET, msg);
+        return 0;
+    }
+    fprintf(stderr, "usage: m1ctl extra <status|on|off|ui <on|off|status>|net <on|off|status>|purge>\n");
+    return 1;
+}
+
+static int cmd_mem(int argc, char **argv) {
+    const char *sub = (argc >= 3) ? argv[2] : "status";
+    if (strcmp(sub, "purge") == 0) {
+        if (geteuid() != 0) {
+            fprintf(stderr, "%s✗%s 'm1ctl mem purge' requires sudo (run: sudo m1ctl mem purge)\n", C_RED, C_RESET);
+            return 1;
+        }
+        char msg[256] = {0};
+        if (m1_extra_purge_quiet(msg, sizeof(msg)) != 0) {
+            fprintf(stderr, "%s✗%s %s\n", C_RED, C_RESET, msg);
+            return 1;
+        }
+        printf("  %s✓%s %s\n", C_GREEN, C_RESET, msg);
+        return 0;
+    } else if (strcmp(sub, "status") == 0) {
+        print_extra_ram_line(get_free_ram_mb());
+        return 0;
+    } else if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 || strcmp(sub, "help") == 0) {
+        printf("usage: sudo m1ctl mem purge\n       m1ctl mem status\n");
+        return 0;
+    }
+    fprintf(stderr, "usage: sudo m1ctl mem purge\n");
+    return 1;
+}
+
 /* ---- 11. Styled Status Command (No Duplicate IOKit Calls) ---- */
 static int cmd_status(void) {
     M1TelemetrySnapshot s;
@@ -4364,6 +4863,13 @@ static int cmd_status(void) {
     } else if (!s.has_battery) {
         printf("  %-34s %sn/a (desktop / AC-only)%s\n", "ac_charge_control", C_DIM, C_RESET);
     }
+    printf("  %-34s %sUI:%s%s  %s·%s  %sNET:%s%s  %s·%s  %sFreeRAM:%.0f MB%s\n",
+           "extra_tweaks",
+           s.extra_ui_on ? C_GREEN : C_DIM, s.extra_ui_on ? "ON" : "OFF", C_RESET,
+           C_DIM, C_RESET,
+           s.extra_net_on ? C_GREEN : C_DIM, s.extra_net_on ? "ON" : "OFF", C_RESET,
+           C_DIM, C_RESET,
+           C_CYAN, s.free_ram_mb, C_RESET);
 
     print_section("AppleCLPC & Power");
     printf("  %-34s %s%.2f W%s   %sHIP:%s %.2f W   %sLPM:%s %.2f W   %sMaxPkg:%s %.0f W\n",
@@ -4647,6 +5153,14 @@ static void usage(void) {
     printf("  m1ctl clpc call <method> [domain] [cluster] | policy | power-target\n");
     printf("  sudo m1ctl pmgr fixed-freq <ECPU|PCPU|...> <mhz|0>\n\n");
 
+    printf("%sExtra Tweaks (Stackable alongside any profile):%s\n", C_BOLD, C_RESET);
+    printf("  m1ctl extra <status|on|off|ui|net|purge>\n");
+    printf("  sudo m1ctl extra on | off       Enable/disable Compositor Turbo + Low-Latency Net (+ purge)\n");
+    printf("  m1ctl extra ui <on|off|status>  Compositor Turbo (reduceTransparency + SLS shadows/blur)\n");
+    printf("  sudo m1ctl extra net <on|off|status>\n");
+    printf("                                  Low-latency net (rx_agg_tcp_host=0, delayed_ack=0)\n");
+    printf("  sudo m1ctl extra purge          One-shot RAM + VRAM purge (alias: sudo m1ctl mem purge)\n\n");
+
     printf("%sUpdates & Options:%s\n", C_BOLD, C_RESET);
     printf("  m1ctl update [--check]          Check or install latest GitHub / Homebrew release\n");
     printf("  sudo m1ctl deepsleep [--default] Save pmset, force hibernate=25, restore on full wake\n");
@@ -4727,6 +5241,10 @@ int main(int argc, char **argv) {
         else usage();
     } else if (strcmp(argv[1], "charge") == 0) {
         rc = cmd_charge(argc >= 3 ? argv[2] : "status");
+    } else if (strcmp(argv[1], "extra") == 0) {
+        rc = cmd_extra(argc, argv);
+    } else if (strcmp(argv[1], "mem") == 0) {
+        rc = cmd_mem(argc, argv);
     } else if (strcmp(argv[1], "gpu") == 0) {
         rc = cmd_gpu(argc, argv);
     } else if (strcmp(argv[1], "fan") == 0) {

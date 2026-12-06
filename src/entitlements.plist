@@ -24,5 +24,7 @@
 	<true/>
 	<key>com.apple.private.ioaccelmemoryinfo</key>
 	<true/>
+	<key>com.apple.private.CoreGraphics.debugging</key>
+	<true/>
 </dict>
 </plist>
